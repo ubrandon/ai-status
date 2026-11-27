@@ -1,0 +1,167 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const {
+  createAntigravityReader,
+  hasWaitingSteps,
+  parseWorkspaceCwd,
+  parseTimestamp,
+  markAntigravitySeen,
+} = require('../src/sessions/antigravity');
+const { hideSession, isUnseen } = require('../src/sessions/sessions');
+const { STATES, writeIcons } = require('../src/sessions/icons');
+
+function makeTemp() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'ai-status-ag-'));
+}
+
+function createSummaryDb(dir, rows = []) {
+  const dbFile = path.join(dir, 'conversation_summaries.db');
+  const db = new DatabaseSync(dbFile);
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id text PRIMARY KEY,
+      title text NOT NULL DEFAULT "",
+      preview text NOT NULL DEFAULT "",
+      step_count integer NOT NULL DEFAULT 0,
+      last_modified_time datetime NOT NULL,
+      workspace_uris text NOT NULL,
+      status text NOT NULL DEFAULT "",
+      source text NOT NULL DEFAULT "",
+      project_id text NOT NULL DEFAULT "",
+      agent_name text NOT NULL DEFAULT "",
+      parent_conversation_id text NOT NULL DEFAULT "",
+      nesting_depth integer NOT NULL DEFAULT 0,
+      not_fully_idle numeric NOT NULL DEFAULT 0,
+      killed numeric NOT NULL DEFAULT 0,
+      last_user_input_time datetime NOT NULL,
+      raw_summary blob
+    );
+  `);
+  const insert = db.prepare(`
+    INSERT INTO conversation_summaries (
+      conversation_id, title, preview, step_count, last_modified_time,
+      workspace_uris, status, parent_conversation_id, nesting_depth,
+      not_fully_idle, killed, last_user_input_time, raw_summary
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const row of rows) {
+    insert.run(
+      row.id,
+      row.title ?? '',
+      row.preview ?? '',
+      row.stepCount ?? 5,
+      row.modified ?? '2026-11-19 03:00:00.000000+00:00',
+      JSON.stringify(row.uris ?? ['file:///Users/test/repo']),
+      row.status ?? 'CASCADE_RUN_STATUS_IDLE',
+      row.parentId ?? '',
+      row.nestingDepth ?? 0,
+      row.notFullyIdle ? 1 : 0,
+      row.killed ? 1 : 0,
+      row.userInput ?? '2026-11-19 02:59:00.000000+00:00',
+      row.rawSummary ?? null,
+    );
+  }
+  db.close();
+  return dbFile;
+}
+
+// Encodes a minimal protobuf message containing field 8 (wire type 2 = 0x42) with payload.
+function waitingProto() {
+  return Buffer.from([0x0a, 0x02, 0x68, 0x69, 0x42, 0x03, 0x08, 0x01, 0x10]);
+}
+
+function nonWaitingProto() {
+  // Field 1 (title="hi"), field 5 (status=2), field 21 (not_fully_idle=1)
+  return Buffer.from([0x0a, 0x02, 0x68, 0x69, 0x28, 0x02, 0xa8, 0x01, 0x01]);
+}
+
+test('parses waiting_steps protobuf field, workspace URIs, and UTC timestamps', () => {
+  assert.equal(hasWaitingSteps(waitingProto()), true);
+  assert.equal(hasWaitingSteps(nonWaitingProto()), false);
+  assert.equal(hasWaitingSteps(null), false);
+  assert.equal(parseWorkspaceCwd('["file:///Users/test/my%20repo"]'), '/Users/test/my repo');
+  assert.equal(parseWorkspaceCwd('[]'), '');
+  assert.equal(parseTimestamp('2026-11-19 03:09:59.228806+00:00'), Date.parse('2026-11-19T03:09:59.228806+00:00'));
+});
+
+test('reads Antigravity conversations from SQLite, maps states, and rolls up subagents', () => {
+  const dir = makeTemp();
+  const now = Date.parse('2026-11-19T03:10:00Z');
+  createSummaryDb(dir, [
+    { id: 'c-run', title: 'Working chat', status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: true, modified: '2026-11-19 03:09:00+00:00' },
+    { id: 'c-wait', title: 'Needs approval', status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: true, rawSummary: waitingProto(), modified: '2026-11-19 03:08:00+00:00' },
+    { id: 'c-done', title: 'Finished chat', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 10, modified: '2026-11-19 03:05:00+00:00' },
+    { id: 'c-killed', title: 'Stopped chat', status: 'CASCADE_RUN_STATUS_IDLE', killed: true, stepCount: 4, modified: '2026-11-19 03:04:00+00:00' },
+    { id: 'c-parent', title: 'Parent with child', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 8, modified: '2026-11-19 03:01:00+00:00' },
+    { id: 'c-child', title: 'Child task', parentId: 'c-parent', nestingDepth: 1, status: 'CASCADE_RUN_STATUS_RUNNING', notFullyIdle: true, modified: '2026-11-19 03:09:30+00:00' },
+    { id: 'c-old', title: 'Old chat', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 5, modified: '2026-11-15 00:00:00+00:00', userInput: '2026-11-15 00:00:00+00:00' },
+    { id: 'c-empty', title: '', preview: '', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 0, modified: '2026-11-19 03:09:00+00:00' },
+  ]);
+  fs.mkdirSync(path.join(dir, 'conversations'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'conversations', 'c-done.db'), Buffer.alloc(420_000));
+
+  const read = createAntigravityReader({
+    dir,
+    hiddenFile: path.join(dir, 'hidden.json'),
+    seenFile: path.join(dir, 'seen.json'),
+    running: () => true,
+    now: () => now,
+  });
+
+  const sessions = read();
+  const byId = Object.fromEntries(sessions.map((s) => [s.id, s]));
+  assert.deepEqual(Object.keys(byId).sort(), ['c-done', 'c-killed', 'c-parent', 'c-run', 'c-wait']);
+  assert.equal(byId['c-run'].state, 'working');
+  assert.equal(byId['c-run'].kind, 'antigravity');
+  assert.equal(byId['c-run'].cwd, '/Users/test/repo');
+  assert.equal(byId['c-wait'].state, 'waiting');
+  assert.equal(byId['c-done'].state, 'done');
+  assert.equal(byId['c-done'].size, 400_000);
+  assert.equal(isUnseen(byId['c-done']), true);
+  assert.equal(byId['c-killed'].state, 'idle');
+  assert.equal(byId['c-parent'].state, 'working');
+  assert.equal(byId['c-parent'].activeAgents, 1);
+  assert.equal(byId['c-parent'].updatedAt, Date.parse('2026-11-19T03:09:30Z'));
+});
+
+test('Antigravity seen, hidden, and closed states work like Codex', () => {
+  const dir = makeTemp();
+  const now = Date.parse('2026-11-19T03:10:00Z');
+  const hiddenFile = path.join(dir, 'hidden.json');
+  const seenFile = path.join(dir, 'seen.json');
+  createSummaryDb(dir, [
+    { id: 'c1', title: 'Done chat', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 5, modified: '2026-11-19 03:05:00+00:00' },
+  ]);
+
+  let live = true;
+  const read = createAntigravityReader({ dir, hiddenFile, seenFile, running: () => live, now: () => now });
+  assert.equal(isUnseen(read()[0]), true);
+
+  markAntigravitySeen('c1', seenFile, now);
+  assert.equal(isUnseen(read()[0]), false);
+
+  live = false;
+  assert.equal(read()[0].state, 'closed');
+
+  live = true;
+  hideSession('c1', hiddenFile, now);
+  assert.deepEqual(read(), []);
+});
+
+test('icons include Antigravity for every state and theme', () => {
+  const dir = makeTemp();
+  const icons = writeIcons(dir);
+  for (const state of STATES) {
+    const entry = icons[`antigravity-${state}`];
+    assert.ok(entry?.light && entry?.dark, `missing antigravity-${state}`);
+    const svg = fs.readFileSync(entry.dark, 'utf8');
+    assert.match(svg, /<svg/);
+    assert.match(svg, /#669DF6/);
+    assert.equal(svg.includes('animateTransform'), state === 'working');
+  }
+});

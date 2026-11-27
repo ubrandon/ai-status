@@ -1,0 +1,249 @@
+{
+  "name": "ai-status",
+  "displayName": "AI Status",
+  "description": "Every open Claude Code, Codex and Antigravity chat and its state, your Codex, Claude and Antigravity allowances, and buttons to start, stop and open the repo's servers and launch its game, in the status bar.",
+  "version": "1.9.6",
+  "publisher": "local-tools",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ubrandon/ai-status"
+  },
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "extensionKind": [
+    "ui"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
+  "scripts": {
+    "test": "node --test",
+    "package": "vsce package"
+  },
+  "contributes": {
+    "views": {
+      "claude-sidebar-secondary": [
+        {
+          "id": "claudeSessionStatus.sessions",
+          "name": "Sessions"
+        }
+      ],
+      "aiChats": [
+        {
+          "id": "aiStatus.chats",
+          "name": "Chats"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "claudeSessionStatus.sessions",
+        "contents": "No open Claude, Codex or Antigravity chats. Chats appear here after their first prompt."
+      },
+      {
+        "view": "aiStatus.chats",
+        "contents": "No open Claude, Codex or Antigravity chats. Chats appear here after their first prompt."
+      }
+    ],
+    "commands": [
+      {
+        "command": "claudeSessionStatus.pick",
+        "title": "Claude Sessions: Open Session\u2026"
+      },
+      {
+        "command": "claudeSessionStatus.markAllSeen",
+        "title": "Claude Sessions: Mark All Finished as Seen",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "claudeSessionStatus.open",
+        "title": "Open Session"
+      },
+      {
+        "command": "claudeSessionStatus.end",
+        "title": "End Session",
+        "icon": "$(close)"
+      },
+      {
+        "command": "claudeSessionStatus.showEnded",
+        "title": "Claude Sessions: Show Ended Chats"
+      },
+      {
+        "command": "codexUsage.refresh",
+        "title": "Codex Usage: Refresh"
+      },
+      {
+        "command": "codexUsage.openDashboard",
+        "title": "Codex Usage: Open Account Dashboard"
+      },
+      {
+        "command": "codexUsage.settings",
+        "title": "Codex Usage: Open Settings"
+      },
+      {
+        "command": "claudeUsage.refresh",
+        "title": "Claude Usage: Refresh"
+      },
+      {
+        "command": "claudeUsage.openDashboard",
+        "title": "Claude Usage: Open Account Dashboard"
+      },
+      {
+        "command": "claudeUsage.settings",
+        "title": "Claude Usage: Open Settings"
+      },
+      {
+        "command": "antigravityUsage.refresh",
+        "title": "Antigravity Usage: Refresh"
+      },
+      {
+        "command": "antigravityUsage.openDashboard",
+        "title": "Antigravity Usage: Open Account Dashboard"
+      },
+      {
+        "command": "antigravityUsage.settings",
+        "title": "Antigravity Usage: Open Settings"
+      },
+      {
+        "command": "aiStatus.servers.toggle",
+        "title": "AI Status: Start or Stop the Repo's Servers"
+      },
+      {
+        "command": "aiStatus.servers.show",
+        "title": "AI Status: Open or Start Server"
+      },
+      {
+        "command": "aiStatus.game.launch",
+        "title": "AI Status: Launch the Game"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "claudeSessionStatus.markAllSeen",
+          "when": "(view == claudeSessionStatus.sessions || view == aiStatus.chats)",
+          "group": "navigation"
+        },
+        {
+          "command": "claudeSessionStatus.showEnded",
+          "when": "(view == claudeSessionStatus.sessions || view == aiStatus.chats)",
+          "group": "1_ended"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "claudeSessionStatus.open",
+          "when": "false"
+        },
+        {
+          "command": "claudeSessionStatus.end",
+          "when": "false"
+        },
+        {
+          "command": "aiStatus.servers.show",
+          "when": "false"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "claudeSessionStatus.end",
+          "when": "(view == claudeSessionStatus.sessions || view == aiStatus.chats) && viewItem == session",
+          "group": "inline"
+        },
+        {
+          "command": "claudeSessionStatus.end",
+          "when": "(view == claudeSessionStatus.sessions || view == aiStatus.chats) && viewItem == session",
+          "group": "1_actions"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AI Account Usage",
+      "properties": {
+        "codexUsage.executablePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute path to the official Codex executable. Otherwise discover VS Code's bundled Codex or a CLI on PATH."
+        },
+        "codexUsage.refreshSeconds": {
+          "type": "number",
+          "default": 300,
+          "minimum": 60,
+          "maximum": 3600,
+          "scope": "application",
+          "description": "How often to refresh account limits, in seconds."
+        },
+        "claudeUsage.executablePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute path to the official Claude executable. Otherwise discover VS Code's bundled Claude or a CLI on PATH."
+        },
+        "claudeUsage.refreshSeconds": {
+          "type": "number",
+          "default": 300,
+          "minimum": 60,
+          "maximum": 3600,
+          "scope": "application",
+          "description": "How often to refresh account limits, in seconds."
+        },
+        "antigravityUsage.executablePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute path to the official Antigravity CLI (agy) executable. Otherwise discover ~/.gemini/bin/agy or a CLI on PATH."
+        },
+        "antigravityUsage.refreshSeconds": {
+          "type": "number",
+          "default": 300,
+          "minimum": 60,
+          "maximum": 3600,
+          "scope": "application",
+          "description": "How often to refresh account limits, in seconds."
+        },
+        "aiStatus.servers.openIn": {
+          "type": "string",
+          "enum": [
+            "vscode",
+            "external"
+          ],
+          "default": "vscode",
+          "scope": "application",
+          "enumDescriptions": [
+            "VS Code's integrated browser, beside the code",
+            "The system's default browser"
+          ],
+          "description": "Where a running server's button opens its URL."
+        }
+      }
+    },
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "aiChats",
+          "title": "Chats",
+          "icon": "resources/chats.svg"
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^4.0.0"
+  },
+  "extensionDependencies": [
+    "anthropic.claude-code"
+  ]
+}

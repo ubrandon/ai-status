@@ -1,0 +1,58 @@
+'use strict';
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+// Every VS Code window shows the same allowances, so the last answer is kept here for all of them: one window starts
+// Claude or Codex to read it, the others take its answer.
+const DIR = path.join(os.homedir(), '.claude', 'ai-status');
+// Longer than a read's own time limit and the kill after it, so a lock left by a window that closed mid-read expires.
+const LOCK_STALE_MS = 60 * 1000;
+
+const cacheFile = (id, dir) => path.join(dir, `usage-${id}.json`);
+
+// The last answer: `{ at, snapshot, error }`, `at` when it was read (ms).
+function readShared(id, dir = DIR) {
+  try {
+    const value = JSON.parse(fs.readFileSync(cacheFile(id, dir), 'utf8'));
+    return value && Number.isFinite(value.at) ? value : undefined;
+  } catch { return undefined; }
+}
+
+function writeShared(id, value, dir = DIR) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const file = cacheFile(id, dir);
+    const temporary = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify(value));
+    fs.renameSync(temporary, file);
+  } catch { /* the next window to look reads again */ }
+}
+
+// Returns a function that releases the claim when this window may read now, or undefined while another window reads.
+// When the folder can't be locked at all, every window reads for itself, as before sharing.
+function claim(id, dir = DIR, now = Date.now()) {
+  const lock = path.join(dir, `usage-${id}.lock`);
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return () => {}; }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(lock, String(process.pid), { flag: 'wx' });
+      return () => { try { fs.unlinkSync(lock); } catch { /* already released */ } };
+    } catch (error) {
+      if (error.code !== 'EEXIST') return () => {};
+      try {
+        if (now - fs.statSync(lock).mtimeMs < LOCK_STALE_MS) return undefined;
+        fs.unlinkSync(lock);
+      } catch { /* released meanwhile: try again */ }
+    }
+  }
+  return undefined;
+}
+
+// Whether an answer is old enough to read again: the refresh interval, or a minute after a failure.
+function due(shared, refreshMs, now = Date.now(), retryMs = 60 * 1000) {
+  if (!shared) return true;
+  return now - shared.at >= (shared.error ? Math.min(retryMs, refreshMs) : refreshMs);
+}
+
+module.exports = { DIR, LOCK_STALE_MS, readShared, writeShared, claim, due };

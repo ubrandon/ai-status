@@ -1,0 +1,50 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { createRequire } = require('node:module');
+
+// The usage indicators with another window holding the read: `state.shared` is that window's answer, `state.claimed`
+// whether this window may read.
+function fixture() {
+  const state = { shared: undefined, claimed: false, bars: [], intervals: [] };
+  const vscode = {
+    StatusBarAlignment: { Right: 2 }, ThemeColor: class {},
+    MarkdownString: class { appendMarkdown() {} appendText() {} },
+    Uri: { parse: (value) => value },
+    window: { createStatusBarItem: () => { const bar = { show() {}, dispose() {} }; state.bars.push(bar); return bar; } },
+    workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }), onDidChangeConfiguration: () => ({ dispose() {} }) },
+    commands: { registerCommand: () => ({ dispose() {} }), executeCommand: async () => undefined },
+    env: { openExternal: async () => true },
+  };
+  const file = path.join(__dirname, '../src/usage/extension.js');
+  const requireLocal = createRequire(file);
+  const shared = requireLocal('./shared');
+  const failing = async () => { throw new Error('not here'); };
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), {
+    module, exports: module.exports, console, Date, AbortController,
+    setInterval: (fn) => { state.intervals.push(fn); return fn; }, clearInterval() {},
+    require: (id) => {
+      if (id === 'vscode') return vscode;
+      if (id === './shared') return { ...shared, readShared: () => state.shared, writeShared() {}, claim: () => (state.claimed ? () => {} : undefined) };
+      if (id === './client') return { discover: failing, readUsage: failing };
+      if (id === './claude-client') return { discoverClaude: failing, readClaudeUsage: failing };
+      if (id === './antigravity-client') return { discoverAntigravity: failing, readAntigravityUsage: failing };
+      return requireLocal(id);
+    },
+  }, { filename: file });
+  module.exports.activate({ subscriptions: [] });
+  return Object.assign(state, { tick: () => state.intervals.forEach((fn) => fn()) });
+}
+
+test('a window waiting on another stops spinning once that window\'s read fails', async () => {
+  const app = fixture();
+  assert.match(app.bars[0].text, /sync~spin/);
+  app.shared = { at: Date.now(), error: 'Codex is not signed in' };
+  app.tick();
+  assert.doesNotMatch(app.bars[0].text, /sync~spin/);
+  assert.match(app.bars[0].text, /unavailable/);
+});
