@@ -10,6 +10,8 @@ Made by Brandon Unglaub ([@ethrenity](https://x.com/ethrenity)). Not an Anthropi
 
 > Shared as-is, with no support. Fork it if you'd like to change something.
 
+![AI Status in VS Code: the list of chats on the left, the chat itself on the right, counts and allowances in the status bar](docs/layout-explained.png)
+
 ## Requirements
 
 - macOS (Linux may mostly work; Windows doesn't)
@@ -30,6 +32,20 @@ Made by Brandon Unglaub ([@ethrenity](https://x.com/ethrenity)). Not an Anthropi
 3. Reload VS Code and restart any open Claude Code chats so they pick up the hooks. Codex and Antigravity chats need no setup.
 
 To build the `.vsix` yourself instead: `npm install`, then `npm run package`. `npm test` runs the tests.
+
+## Set up the layout
+
+The layout that works best: the list of every chat on the left, the chat you're in on the right, your code in the middle.
+
+![VS Code with AI Status's Chats list in the left sidebar, code in the middle, and the Claude Code, Codex and Antigravity chat tabs in the right sidebar](docs/layout.png)
+
+1. **Show the right sidebar**, if it's hidden: View → Appearance → Secondary Side Bar (`⌥⌘B`).
+2. **Put the chats themselves on the right.** Claude Code opens there already. If Codex or Antigravity open somewhere else, drag their tab into the right sidebar, next to Claude Code.
+3. **Move the list to the left.** AI Status's **Chats** tab (two speech bubbles) appears in the right sidebar after installing. Drag that icon onto the Activity Bar on the far left. If you lose it, View → Open View… → **Chats** brings it back.
+
+Now clicking a chat in the list opens it on the right. A chat in another repo opens that repo's window first.
+
+The counts and allowances show in the status bar along the bottom with no setup. Claude Code's own panel also gets a **Sessions** list with the same chats, if you'd rather keep everything on one side.
 
 ## Code layout
 
