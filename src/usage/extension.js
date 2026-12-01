@@ -4,7 +4,7 @@ const { discover, readUsage } = require('./client');
 const { discoverClaude, readClaudeUsage } = require('./claude-client');
 const { discoverAntigravity, readAntigravityUsage } = require('./antigravity-client');
 const { windows, buckets, windowLabel, summarize, resetsIn } = require('./usage');
-const { readShared, writeShared, claim, due } = require('./shared');
+const { readShared, writeShared, claim, due, noteReader } = require('./shared');
 
 // How often each window looks at the shared answer; only one reads again once it's due.
 const CHECK_MS = 30 * 1000;
@@ -27,6 +27,7 @@ function createIndicator(context, provider) {
   let timer;
   let controller;
   let adoptedAt = 0;
+  let failures = 0;  // reads failed in a row, here or in another window
   let elsewhere = false;  // another window is reading
 
   function render() {
@@ -76,6 +77,7 @@ function createIndicator(context, provider) {
     elsewhere = false;
     if (shared.snapshot) snapshot = shared.snapshot;
     error = shared.error;
+    failures = shared.failures || 0;
     if (!disposed) render();
   }
 
@@ -96,14 +98,15 @@ function createIndicator(context, provider) {
     render();
     try {
       const binary = await provider.discover(vscode.workspace.getConfiguration(prefix).get('executablePath', ''));
-      snapshot = await provider.read(binary, { signal: controller.signal });
+      snapshot = await provider.read(binary, { signal: controller.signal, onSpawn: (pid) => noteReader(provider.id, pid) });
       error = undefined;
-    } catch (failure) { error = failure.message; }
+      failures = 0;
+    } catch (failure) { error = failure.message; failures += 1; }
     finally {
       busy = false;
       if (!disposed) {
         adoptedAt = Date.now();
-        writeShared(provider.id, { at: adoptedAt, snapshot, error });
+        writeShared(provider.id, { at: adoptedAt, snapshot, error, failures });
         render();
       }
       release();

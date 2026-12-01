@@ -5,6 +5,7 @@ const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 const { fileURLToPath } = require('node:url');
 const { RECENT_MS, readHidden, repoName, writeAtomic } = require('./sessions');
+const { readerPid } = require('../usage/shared');
 
 const ANTIGRAVITY_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const SEEN_FILE = path.join(os.homedir(), '.claude', 'session-status-antigravity-seen.json');
@@ -134,14 +135,18 @@ function dbSignature(dbFile) {
   return `${part(dbFile)}|${part(`${dbFile}-wal`)}`;
 }
 
-// Antigravity conversations share the local `agy --hub` process, so when none runs they show "not running".
-function createAntigravityWatch({ interval = PROCESS_CHECK_MS } = {}) {
+// Antigravity conversations share the local `agy --hub` process, so when none runs they show "not running". The hub
+// the usage indicator starts for a moment to read the allowance (`reader`, its pid) is not one of them.
+function createAntigravityWatch({ interval = PROCESS_CHECK_MS, reader = () => readerPid('antigravity') } = {}) {
   let running = true;
   let checkedAt = 0;
   return function antigravityRunning() {
     if (Date.now() - checkedAt >= interval) {
       checkedAt = Date.now();
-      execFile('pgrep', ['-f', 'agy.* --hub'], (error) => { running = !error; });
+      execFile('pgrep', ['-f', 'agy.* --hub'], (error, stdout) => {
+        const skip = reader();
+        running = !error && String(stdout).split('\n').some((line) => Number(line) > 0 && Number(line) !== skip);
+      });
     }
     return running;
   };
@@ -195,6 +200,7 @@ function createAntigravityReader({
           killed,
           stepCount,
           modifiedAt,
+          userInputAt,
           lastActivity: Math.max(modifiedAt, userInputAt),
         };
       });
@@ -242,7 +248,8 @@ function createAntigravityReader({
                 ? 'done'
                 : 'idle';
       if (!ALWAYS_SHOWN.has(state) && updatedAt < since) continue;
-      if (updatedAt <= (hidden[entry.id] ?? 0)) continue;
+      // An ended chat stays off the list until its next prompt: one at work writes on, which alone would bring it back.
+      if ((entry.userInputAt || updatedAt) <= (hidden[entry.id] ?? 0)) continue;
       const title = entry.title || (ALWAYS_SHOWN.has(state) ? 'New session' : '');
       if (!title) continue;
 

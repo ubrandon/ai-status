@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { RECENT_MS, readHidden, repoName, writeAtomic } = require('./sessions');
+const { readerPid } = require('../usage/shared');
 
 const CODEX_DIR = path.join(os.homedir(), '.codex');
 const SEEN_FILE = path.join(os.homedir(), '.claude', 'session-status-codex-seen.json');
@@ -14,6 +15,8 @@ const SCAN_BYTES = 1024 * 1024;
 const DAYS_BACK = 7;
 const PROCESS_CHECK_MS = 10 * 1000;
 const TURN_STATES = { task_started: 'working', task_complete: 'done', turn_aborted: 'idle' };
+// Codex's own server, as `ps` lists it: the program, then `app-server` among its arguments.
+const SERVER = /(^|\/)codex\s(.*\s)?app-server(\s|$)/;
 const TURN_MARKERS = Object.keys(TURN_STATES).map((kind) => Buffer.from(`"type":"event_msg","payload":{"type":"${kind}"`));
 
 function readRange(file, start, end) {
@@ -48,6 +51,8 @@ function parseRollout(text) {
     const at = Date.parse(entry.timestamp) || 0;
     const kind = entry.payload?.type;
     if (TURN_STATES[kind]) [info.turn, info.turnAt] = [TURN_STATES[kind], at];
+    if (kind === 'task_started') info.startedAt = at;
+    if (kind === 'user_message') info.promptAt = at;
     if (kind === 'user_message' && typeof entry.payload.message === 'string') {
       info.firstPrompt ??= entry.payload.message;
       info.lastPrompt = entry.payload.message;
@@ -96,18 +101,33 @@ function firstLine(text) {
   return prompt.length > 120 ? `${prompt.slice(0, 119)}…` : prompt;
 }
 
+// `ps -axww -o pid=,lstart=,command=` in the C locale: when each Codex server started (ms; 0 when unreadable), leaving
+// out the one the usage indicator starts for a moment to read the allowance (`skip`, its pid).
+function serverStarts(text, skip = 0) {
+  const starts = [];
+  for (const line of text.split('\n')) {
+    const match = /^\s*(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(line);
+    if (match && Number(match[1]) !== skip && SERVER.test(match[3])) starts.push(Date.parse(match[2].replace(/\s+/g, ' ')) || 0);
+  }
+  return starts;
+}
+
 // Whether VS Code's Codex is running at all: its threads have no process of their own, so a turn left "working"
 // by a closed window would otherwise spin forever. Checked in the background; true until the first check says otherwise.
-function createProcessWatch({ interval = PROCESS_CHECK_MS } = {}) {
-  let running = true;
+// `oldest()` is when the longest-running server started (0 when unknown): a turn begun before it has no server left.
+function createProcessWatch({ interval = PROCESS_CHECK_MS, reader = () => readerPid('codex') } = {}) {
+  let starts;
   let checkedAt = 0;
-  return function codexRunning() {
+  const codexRunning = () => {
     if (Date.now() - checkedAt >= interval) {
       checkedAt = Date.now();
-      execFile('pgrep', ['-f', 'codex.* app-server'], (error) => { running = !error; });
+      execFile('ps', ['-axww', '-o', 'pid=,lstart=,command='], { env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 32 * 1024 * 1024 },
+        (error, stdout) => { if (!error) starts = serverStarts(stdout, reader()); });
     }
-    return running;
+    return !starts || starts.length > 0;
   };
+  codexRunning.oldest = () => (starts?.length ? Math.min(...starts) : 0);
+  return codexRunning;
 }
 
 // Lists recent Codex chats from its rollouts, read incrementally: a long chat's rollout runs to tens of MB.
@@ -184,6 +204,10 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
     const seen = readSeen(seenFile);
     const names = threadNames();
     const live = running();
+    // Each window has its own server, and a turn only runs in the one that started it. A turn still "working" that
+    // began before every running server started was cut off when its window closed or reloaded.
+    const oldest = running.oldest?.() || 0;
+    const cutOff = (info) => info.turn === 'working' && oldest > 0 && info.turnAt > 0 && info.turnAt < oldest;
     const sessions = [];
     const entries = recentRollouts().map(({ file, stat }) => ({ ...rolloutInfo(file, stat), stat }));
     const children = new Map();
@@ -198,7 +222,7 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
       const result = { active: 0, finishedAt: 0, cancelledAt: 0, lastActivity: 0 };
       for (const child of children.get(id) ?? []) {
         const nested = descendants(child.meta.id, visited);
-        result.active += nested.active + (!child.info.turn || child.info.turn === 'working' ? 1 : 0);
+        result.active += nested.active + (!child.info.turn || (child.info.turn === 'working' && !cutOff(child.info)) ? 1 : 0);
         result.finishedAt = Math.max(result.finishedAt, nested.finishedAt, child.info.turn === 'done' ? child.info.turnAt || 0 : 0);
         result.cancelledAt = Math.max(result.cancelledAt, nested.cancelledAt, child.info.turn === 'idle' ? child.info.turnAt || 0 : 0);
         result.lastActivity = Math.max(result.lastActivity, nested.lastActivity, child.info.lastActivity || 0);
@@ -210,11 +234,13 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
       if (!meta || meta.subagent) continue;
       const agents = descendants(meta.id);
       const updatedAt = Math.max(info.lastActivity || stat.mtimeMs, agents.lastActivity);
-      if (updatedAt < since || updatedAt <= (hidden[meta.id] ?? 0)) continue;
+      // An ended chat stays off the list until its next prompt or turn: one at work writes on, which alone would bring it back.
+      const begunAt = Math.max(info.promptAt || 0, info.startedAt || 0, info.turn === 'working' ? info.turnAt || 0 : 0) || updatedAt;
+      if (updatedAt < since || begunAt <= (hidden[meta.id] ?? 0)) continue;
       const title = names.get(meta.id) || (info.firstPrompt && firstLine(info.firstPrompt)) || (info.lastPrompt && firstLine(info.lastPrompt));
       if (!title) continue;
       const cancelledAfterReply = info.turn === 'done' && agents.cancelledAt > (info.turnAt || 0);
-      const state = !live ? 'closed' : agents.active ? 'working' : cancelledAfterReply ? 'idle' : info.turn ?? 'idle';
+      const state = !live ? 'closed' : agents.active ? 'working' : cancelledAfterReply || cutOff(info) ? 'idle' : info.turn ?? 'idle';
       sessions.push({
         id: meta.id,
         kind: 'codex',
@@ -255,4 +281,4 @@ function markCodexSeen(id, file = SEEN_FILE, now = Date.now()) {
   writeAtomic(file, JSON.stringify(seen));
 }
 
-module.exports = { createCodexReader, createProcessWatch, parseRollout, parseMeta, markCodexSeen };
+module.exports = { createCodexReader, createProcessWatch, serverStarts, parseRollout, parseMeta, markCodexSeen };

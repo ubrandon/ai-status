@@ -14,7 +14,14 @@ const PRIORITY = 98;
 const LAST_MODE = 'aiStatus.game.lastMode';
 const LAST_SERVER_MODE = 'aiStatus.servers.lastMode:';
 
+// The buttons run commands the repo itself names (its scripts, .vscode/ai-status.json, its engine), so a repo not yet
+// trusted gets none of them until it is.
 function activate(context) {
+  if (vscode.workspace.isTrusted !== false) return run(context);
+  context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => run(context)));
+}
+
+function run(context) {
   const toggle = vscode.window.createStatusBarItem('aiStatus.servers', vscode.StatusBarAlignment.Left, PRIORITY);
   toggle.name = 'Repo Servers';
   toggle.command = 'aiStatus.servers.toggle';

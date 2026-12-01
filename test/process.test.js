@@ -91,3 +91,10 @@ test('leftover locks, seen marks and temporaries go after an hour; a live chat\'
   sweepLeftovers(dir, now);
   assert.deepEqual(fs.readdirSync(dir).sort(), ['live.json', 'live.lock', 'live.seen', 'recent.lock', 'recent.seen.tmp']);
 });
+
+test('a record with no process to check ages out after a day instead of running forever', () => {
+  const day = 24 * 60 * 60 * 1000;
+  assert.equal(isAlive(0, { at: 1000 }, undefined, 1_000_000 + day - 1000), true);
+  assert.equal(isAlive(1, { at: 1000 }, undefined, 1_000_000 + day + 1000), false);
+  assert.equal(isAlive(undefined, undefined), true);
+});

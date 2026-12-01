@@ -14,7 +14,7 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 
 ### Hooks
 
-`hooks/session-status.sh <state>` runs as a global Claude Code hook and writes `~/.claude/session-status/<session id>.json`. `hooks/install-status-hooks.py` adds all nine to `~/.claude/settings.json`; running it again adds nothing, and it recognises hooks already set up by hand.
+`hooks/session-status.sh <state>` runs as a global Claude Code hook and writes `~/.claude/session-status/<session id>.json`. `hooks/install-status-hooks.py` adds all eleven to `~/.claude/settings.json`; running it again adds nothing, and it recognises hooks already set up by hand.
 
 | Hook | Records |
 | --- | --- |
@@ -25,10 +25,13 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 | `Stop` | done, but only when no reported background work remains |
 | `SubagentStart`, `SubagentStop` | tracks subagents, so the parent isn't marked done early |
 | `StopFailure` | idle, without a completion checkmark |
+| `ElicitationResult`, `PermissionDenied` | working again after a wait |
 | `SessionEnd` | removes the file |
 
 - Hook data holds IDs and states only: never prompts, replies or shell commands.
 - A chat only reports after it starts (or restarts) with the hooks set up.
+- Claude Code has no hook for approving a tool call, so a chat stays "waiting" after you approve one until that tool finishes.
+- When the hook can't name the chat's process, it keeps the one it recorded before; a record with none at all counts as running for a day after its last change.
 - `PostToolUse` runs after every tool call, so it's kept cheap. The commonest case (a tool finishing while the record already says working) is answered by the shell alone, about 13 ms against 75 ms through Python. Python is used for locking and atomic writes, and looks up the chat's process with `ps` only when a chat starts, a prompt is sent, or a record has no process yet.
 - The system Python runs without `-I`, because `-I` also drops macOS's shared bytecode cache and makes it recompile the standard library on every call.
 
@@ -93,10 +96,11 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 - State is the latest turn event: `task_started` is working, `task_complete` finished, `turn_aborted` idle.
 - Subagents (`source.subagent.thread_spawn.parent_thread_id`) count toward their parent, including nested ones, and never get their own row. The parent stays working while any of them is. Internal agents with no parent link, such as guardian reviews, are left out.
 - A turn can hold many MB of tool output, so its start is found by searching backwards the first time; after that only new bytes are read.
-- All Codex chats share one `codex app-server` process. When none runs (checked every 10 s with `pgrep`), every Codex chat shows as not running.
+- Each window runs its own `codex app-server`, and chats have no process of their own. When none runs (checked every 10 s with `ps`), every Codex chat shows as not running. The one the usage indicator starts to read the allowance isn't counted.
+- A turn still working that began before every running server started was cut off by its window closing, and shows idle. One cut off while an older window's server still runs can't be told from a turn at work, and keeps spinning.
 - Codex doesn't save approval prompts to its files, so a Codex chat never shows "waiting".
 - Clicking opens the chat through Codex's link handler, `<editor>://openai.chatgpt/local/<thread id>`; VS Code may ask once to allow it.
-- Seen times are kept in `~/.claude/session-status-codex-seen.json`. The × only hides a Codex chat; stopping the shared process would stop them all.
+- Seen times are kept in `~/.claude/session-status-codex-seen.json`. The × only hides a Codex chat, until its next prompt; stopping the shared process would stop them all.
 
 ## Antigravity chats
 
@@ -104,8 +108,8 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 
 - `waiting_steps` means waiting; `CASCADE_RUN_STATUS_RUNNING`, `BUSY` or `not_fully_idle` means working; `CASCADE_RUN_STATUS_IDLE` with steps means finished (or idle if stopped).
 - Subagent conversations (`parent_conversation_id`, `nesting_depth`) count toward their parent and get no row of their own.
-- When no `agy --hub` process runs (checked every 10 s with `pgrep`), Antigravity chats show as not running.
-- Clicking opens the chat through `antigravity.openConversation`. Seen times are kept in `~/.claude/session-status-antigravity-seen.json`. The × only hides the chat.
+- When no `agy --hub` process runs (checked every 10 s with `pgrep`), Antigravity chats show as not running. The hub the usage indicator starts to read the allowance isn't counted.
+- Clicking opens the chat through `antigravity.openConversation`. Seen times are kept in `~/.claude/session-status-antigravity-seen.json`. The × only hides the chat, until its next prompt.
 
 ## Allowances
 

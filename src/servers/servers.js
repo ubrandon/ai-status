@@ -9,8 +9,9 @@ const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', 'out']);
 const INSPECTOR_PORTS = new Set([9229, 9230]);
 const INTERPRETERS = new Set(['node', 'python', 'python3', 'bun', 'deno', 'ruby']);
 // Editors, assistants and the game itself sit in the repo and hold ports too, but are never servers to stop. Nor is
-// adb's daemon: a dev script's `adb reverse` starts it in the repo, and it outlives every server there.
-const NEVER = /Visual Studio Code|Code Helper|Cursor\.app|(^|\/)claude(\s|$)|@anthropic-ai\/|(^|\/)codex(\s|$)|@openai\/codex|(^|\/)agy(\s|$)|(^|\/)adb(\s|$)/;
+// adb's daemon: a dev script's `adb reverse` starts it in the repo, and it outlives every server there. Nor a browser a
+// chat or test started with its profile in the repo and a debugging port open.
+const NEVER = /Visual Studio Code|Code Helper|Cursor\.app|Google Chrome|Chromium|chrome-headless-shell|(^|\/)claude(\s|$)|@anthropic-ai\/|(^|\/)codex(\s|$)|@openai\/codex|(^|\/)agy(\s|$)|(^|\/)adb(\s|$)/;
 const GODOT = /(^|\/)Godot[^/\s]*(\s|$)/;
 // Servers that listen on UDP or start from elsewhere, so a TCP listener check alone misses them.
 const SERVER_ARGS = /(^|\s)--server(\s|=|$)|(^|\/)llama-server(\s|$)/;

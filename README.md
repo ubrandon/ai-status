@@ -64,7 +64,7 @@ The small mark on each icon's corner shows which assistant it is: an orange burs
 - **Open a chat:** click it. A chat from another repo opens that repo's window.
 - **viewing** means the chat is open in this window. **selected** means it's the last one you opened from the list.
 - **Size:** each chat shows how long ago it was active and how big it is. 🔸 marks 20 MB and up, 🔺 100 MB and up. Big chats are slow to open.
-- **End a chat:** hover and click ×. For Claude Code this stops the chat; its history is kept, so you can pick it back up. For Codex and Antigravity it only hides the chat. **Show Ended Chats** in the list's `…` menu brings them back.
+- **End a chat:** hover and click ×. For Claude Code this stops the chat; its history is kept, so you can pick it back up. For Codex and Antigravity it only hides the chat until you next prompt it. **Show Ended Chats** in the list's `…` menu brings them back.
 - The list shows chats active in the last day.
 
 ## The status bar
