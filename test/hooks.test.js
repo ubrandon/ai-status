@@ -104,7 +104,7 @@ test('hook installation preserves unrelated configuration and is idempotent', ()
   assert.equal(data.theme, existing.theme);
   assert.deepEqual(data.hooks.Stop[0], existing.hooks.Stop[0]);
   assert.equal(data.hooks.Stop.length, 2);
-  assert.equal(Object.keys(data.hooks).length, 9);
+  assert.equal(Object.keys(data.hooks).length, 11);
   assert.equal(data.hooks.PostToolUse[0].matcher, '*');
   assert.deepEqual(data.hooks.SubagentStart[0], existing.hooks.SubagentStart[0]);
   assert.equal(data.hooks.SubagentStart.length, 2);

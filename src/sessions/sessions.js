@@ -23,8 +23,9 @@ const processStarts = createProcessStarts();
 
 // Alive only if a process has the number and, when the hook recorded its start time, started then: numbers are reused,
 // so a chat left behind by a crash would otherwise show as running, and End could stop whatever has its number now.
-function isAlive(pid, record, startOf = processStarts) {
-  if (!Number.isInteger(pid) || pid <= 1) return true;
+// A record with no process to check (the hook couldn't name one) counts as running for a day after its last change.
+function isAlive(pid, record, startOf = processStarts, now = Date.now()) {
+  if (!Number.isInteger(pid) || pid <= 1) return !record?.at || now - record.at * 1000 < RECENT_MS;
   try { process.kill(pid, 0); } catch (error) { if (error.code !== 'EPERM') return false; }
   const expected = normalize(record?.pidStart);
   if (!expected) return true;
@@ -156,7 +157,7 @@ function createReader({ dir = STATUS_DIR, projectsDir = PROJECTS_DIR, hiddenFile
       const file = path.join(dir, name);
       let record;
       try { record = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
-      if (alive(record.pid, record)) records.set(record.id, record);
+      if (alive(record.pid, record, undefined, now())) records.set(record.id, record);
       else removeChat(dir, chatOf(name));
     }
     return records;

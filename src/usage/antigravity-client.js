@@ -115,7 +115,7 @@ function normalizeAntigravityUsage(quotaResponse, userStatusResponse = {}, now =
   };
 }
 
-function readAntigravityUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn, fetchImpl = fetch, findPort = freePort } = {}) {
+function readAntigravityUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn, fetchImpl = fetch, findPort = freePort, onSpawn } = {}) {
   return new Promise((resolve, reject) => {
     let done = false;
     let child;
@@ -167,6 +167,7 @@ function readAntigravityUsage(binary, { timeoutMs = 25000, signal, spawnProcess 
       } catch {
         return finish(new Error('Unable to launch Antigravity. Check the executable path.'));
       }
+      if (child.pid) onSpawn?.(child.pid);
       child.once('error', () => finish(new Error('Unable to launch Antigravity. Check the executable path.')));
       child.once('close', () => { clearTimeout(killTimer); finish(new Error('Antigravity closed before returning account usage.')); });
 

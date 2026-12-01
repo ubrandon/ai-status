@@ -184,3 +184,36 @@ test('a child aborted after the parent reply does not manufacture a completed ch
   fs.appendFileSync(root, event('task_complete', '2026-10-12T19:30:00Z') + '\n');
   assert.equal(read()[0].state, 'done');
 });
+
+test('a turn begun before every running Codex server started was cut off, and the usage reader is not a server', () => {
+  const { serverStarts } = require('../src/sessions/codex');
+  const ps = [
+    '  100 Mon Oct 12 19:30:00 2026 /x/bin/codex -c features.code_mode_host=true app-server --analytics-default-enabled',
+    '  200 Mon Oct 12 19:50:00 2026 /x/bin/codex -s read-only -a never app-server',
+    '  300 Mon Oct 12 18:00:00 2026 pgrep -f codex.* app-server',
+  ].join('\n');
+  assert.deepEqual(serverStarts(ps, 200), [new Date(2026, 9, 12, 19, 30).getTime()]);
+  assert.equal(serverStarts(ps).length, 2);
+
+  const dir = codexHome();
+  writeRollout(dir, 'lost', [meta('lost'), event('user_message', '2026-10-12T19:00:00Z', { message: 'go' }), event('task_started', '2026-10-12T19:00:00Z')]);
+  writeRollout(dir, 'root', [meta('root'), event('user_message', '2026-10-12T19:40:00Z', { message: 'go' }), event('task_complete', '2026-10-12T19:45:00Z')]);
+  writeRollout(dir, 'child', [meta('child', { subagent: { thread_spawn: { parent_thread_id: 'root' } } }), event('task_started', '2026-10-12T19:00:00Z')]);
+  const running = Object.assign(() => true, { oldest: () => Date.parse('2026-10-12T19:30:00Z') });
+  const states = Object.fromEntries(reader(dir, { running })().map((s) => [s.id, s.state]));
+  assert.deepEqual(states, { lost: 'idle', root: 'done' });
+  running.oldest = () => Date.parse('2026-10-12T18:00:00Z');
+  assert.deepEqual(Object.fromEntries(reader(dir, { running })().map((s) => [s.id, s.state])), { lost: 'working', root: 'working' });
+});
+
+test('an ended chat at work stays off the list until its next prompt', () => {
+  const dir = codexHome();
+  const file = writeRollout(dir, 'a', [meta('a'), event('user_message', '2026-10-12T19:00:00Z', { message: 'go' }), event('task_started', '2026-10-12T19:00:00Z')]);
+  const read = reader(dir);
+  assert.equal(read()[0].state, 'working');
+  hideSession('a', path.join(dir, 'hidden.json'), Date.parse('2026-10-12T19:05:00Z'));
+  fs.appendFileSync(file, event('agent_message', '2026-10-12T19:06:00Z') + '\n' + event('task_complete', '2026-10-12T19:07:00Z') + '\n');
+  assert.deepEqual(read(), []);
+  fs.appendFileSync(file, event('user_message', '2026-10-12T19:08:00Z', { message: 'more' }) + '\n');
+  assert.equal(read().length, 1);
+});

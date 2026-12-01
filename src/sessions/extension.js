@@ -223,7 +223,8 @@ function activate(context) {
   }
 
   // Asks first only for a Claude chat at work, the one case where ending cuts something off: its turn stops part way.
-  // Codex and Antigravity chats share one process with every other, so ending one only takes it off the list.
+  // Codex and Antigravity chats share one process with every other, so ending one only takes it off the list, where
+  // it stays until its next prompt.
   async function end(session) {
     if (!session?.id) return;
     if (session.kind === 'codex' || session.kind === 'antigravity') {
@@ -270,7 +271,8 @@ function activate(context) {
 }
 
 function workspacePaths() {
-  return (vscode.workspace.workspaceFolders ?? []).map(({ uri }) => uri.fsPath);
+  // A remote window's folders (SSH, container) are paths on another machine; the chats listed here are this one's.
+  return (vscode.workspace.workspaceFolders ?? []).filter(({ uri }) => !uri.scheme || uri.scheme === 'file').map(({ uri }) => uri.fsPath);
 }
 
 function toTreeItem(element, icons, marker) {

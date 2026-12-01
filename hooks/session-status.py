@@ -14,11 +14,16 @@ TERMINAL = {'completed', 'done', 'failed', 'killed', 'cancelled', 'canceled', 's
 SHELL = re.compile(r'-?(?:ba|z|da|k)?sh')
 # The chat's process changes only when a chat starts or resumes; a prompt re-checks it cheaply.
 FIND_PROCESS_ON = ('SessionStart', 'UserPromptSubmit')
+# Recorded when the chat's process can't be named, so every later tool call doesn't look again.
+NO_PROCESS = {'pid': 0, 'pidStart': '', 'pidName': ''}
+# How long a stopped agent is remembered, in seconds: long enough for a stop hook's older snapshot to arrive.
+ENDED_KEPT = 600
 
 
 def parent_process():
     """The first ancestor that isn't a shell, with its start time and name, so a reader can
-    tell it from a later process given the same number."""
+    tell it from a later process given the same number. None when there is none to name (the
+    chat's process has gone, or ps failed): a shell or launchd is never recorded as the chat."""
     import subprocess
     pid = int(sys.argv[2]) if len(sys.argv) > 2 else os.getppid()
     env = dict(os.environ, LC_ALL='C')
@@ -27,18 +32,18 @@ def parent_process():
             fields = subprocess.check_output(['ps', '-o', 'ppid=,lstart=,comm=', '-p', str(pid)],
                                              text=True, stderr=subprocess.DEVNULL, env=env).split()
         except (OSError, subprocess.SubprocessError):
-            break
+            return None
         if len(fields) < 7:
-            break
+            return None
         name = os.path.basename(' '.join(fields[6:]))
         if not SHELL.fullmatch(name):
             return {'pid': pid, 'pidStart': ' '.join(fields[1:6]), 'pidName': name}
         pid = int(fields[0])
-    return {'pid': pid, 'pidStart': '', 'pidName': ''}
+    return None
 
 
 def needs_process(record, data):
-    return data.get('hook_event_name') in FIND_PROCESS_ON or not record.get('pid') or 'pidStart' not in record
+    return data.get('hook_event_name') in FIND_PROCESS_ON or 'pidStart' not in record
 
 
 def reduce(record, data, requested, now, proc=None):
@@ -90,13 +95,15 @@ def reduce(record, data, requested, now, proc=None):
     completed = record.get('completedAt', 0)
     if state == 'done' and record.get('state') != 'done':
         completed = now * 1000
-    # A subagent's hook keeps the process its chat already recorded.
-    if record.get('pid') and (proc is None or agent):
+    # Agents whose stop is older than any snapshot still in flight no longer need remembering.
+    ended_agents = {key: value for key, value in ended_agents.items() if now - value < ENDED_KEPT}
+    # A subagent's hook keeps the process its chat already recorded, and so does a look that found none.
+    if record.get('pid', 0) > 1 and (proc is None or agent):
         proc = {'pid': record['pid'], 'pidStart': record.get('pidStart', ''), 'pidName': record.get('pidName', '')}
     result = {**record, 'id': data['session_id'], 'state': state, 'mainState': main,
               'cwd': data.get('cwd', record.get('cwd', '')),
               'transcript': data.get('transcript_path', record.get('transcript', '')),
-              **(proc or {}),
+              **(proc or ({} if 'pidStart' in record else NO_PROCESS)),
               'agents': agents, 'endedAgents': ended_agents, 'background': background,
               'activeAgents': len(active_agents), 'backgroundCount': len(active),
               'scheduled': scheduled, 'completedAt': completed}

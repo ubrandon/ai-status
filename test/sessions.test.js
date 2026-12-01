@@ -97,7 +97,7 @@ test('finished and idle chats hide after a day, but working and waiting ones nev
   fs.writeFileSync(path.join(dir, 'c.json'), line({ id: 'c', state: 'working', pid: 0, at: 100_000 - dayAgo }));
   fs.writeFileSync(path.join(dir, 'd.json'), line({ id: 'd', state: 'waiting', pid: 0, at: 100_000 - dayAgo }));
 
-  const sessions = createReader({ dir, projectsDir: path.join(dir, 'none'), hiddenFile: path.join(dir, 'none.json'), now: () => 100_000 * 1000 })();
+  const sessions = createReader({ dir, projectsDir: path.join(dir, 'none'), hiddenFile: path.join(dir, 'none.json'), alive: () => true, now: () => 100_000 * 1000 })();
 
   assert.deepEqual(sessions.map((session) => session.id).sort(), ['b', 'c', 'd']);
 });

@@ -37,6 +37,14 @@ test('an answer is read again once due, sooner after a failure', () => {
   assert.equal(shared.due({ at: 1000 }, 300_000, 301_000), true);
   assert.equal(shared.due({ at: 1000, error: 'offline' }, 300_000, 60_500), false);
   assert.equal(shared.due({ at: 1000, error: 'offline' }, 300_000, 62_000), true);
+  // Failures in a row wait twice as long each time, up to half an hour.
+  assert.equal(shared.due({ at: 1000, error: 'offline', failures: 3 }, 300_000, 200_000), false);
+  assert.equal(shared.due({ at: 1000, error: 'offline', failures: 3 }, 300_000, 242_000), true);
+  assert.equal(shared.due({ at: 1000, error: 'offline', failures: 20 }, 300_000, 1_700_000), false);
+  assert.equal(shared.due({ at: 1000, error: 'offline', failures: 20 }, 300_000, 1_802_000), true);
+  shared.noteReader('codex', 4321, dir);
+  assert.equal(shared.readerPid('codex', dir), 4321);
+  assert.equal(shared.readerPid('claude', dir), 0);
 });
 
 // Two VS Code windows of the extension, with Claude and Codex replaced by counted fakes.

@@ -19,6 +19,9 @@ EVENTS = {
     'SubagentStart': 'agent-start',
     'SubagentStop': 'agent-stop',
     'StopFailure': 'idle',
+    # The answers that end a wait without a tool call following at once.
+    'ElicitationResult': 'working',
+    'PermissionDenied': 'working',
 }
 MATCHERS = {'PostToolUse': '*'}
 

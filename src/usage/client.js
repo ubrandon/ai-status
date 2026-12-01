@@ -38,7 +38,7 @@ async function discover(configured = '') {
   throw new Error('Codex was not found. Set Codex Usage: Executable Path to the official Codex CLI.');
 }
 
-function readUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn } = {}) {
+function readUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn, onSpawn } = {}) {
   return new Promise((resolve, reject) => {
     let done = false;
     let account;
@@ -70,6 +70,7 @@ function readUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn } =
         env: { ...process.env, RUST_LOG: 'off' }
       });
     } catch { return finish(new Error('Unable to launch Codex. Check the executable path.')); }
+    if (child.pid) onSpawn?.(child.pid);
     timer = setTimeout(() => finish(new Error('Codex did not return usage in time. Try refreshing.')), timeoutMs);
     signal?.addEventListener('abort', abort, { once: true });
     child.once('error', () => finish(new Error('Unable to launch Codex. Check the executable path.')));
