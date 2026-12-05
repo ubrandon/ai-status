@@ -1,8 +1,8 @@
 'use strict';
 const vscode = require('vscode');
-const { createReader, createOrder, sizeLabel, summarize, isUnseen, markSeen, endSession, unhideAll, requestOpen, claimOpenRequest, folderFor, repoRoot, groupByRepo, ago } = require('./sessions');
-const { createCodexReader, markCodexSeen } = require('./codex');
-const { createAntigravityReader, markAntigravitySeen } = require('./antigravity');
+const { createReader, createOrder, readHidden, sizeLabel, summarize, isUnseen, markSeen, endSession, unhideAll, requestOpen, claimOpenRequest, folderFor, repoRoot, groupByRepo, ago } = require('./sessions');
+const { createCodexReader, markCodexSeen, markManyCodexSeen } = require('./codex');
+const { createAntigravityReader, markAntigravitySeen, markManyAntigravitySeen } = require('./antigravity');
 const { writeIcons } = require('./icons');
 const { sessionKey, readTabs, createSelection } = require('./selection');
 
@@ -32,7 +32,10 @@ function activate(context) {
   const readAntigravity = createAntigravityReader();
   const order = createOrder();
   // A failure reading one kind of chat leaves the others listed.
-  const readSessions = () => [readClaude, readCodex, readAntigravity].flatMap((read) => { try { return read(); } catch (error) { console.error(error); return []; } });
+  const readSessions = () => {
+    const hidden = readHidden();
+    return [readClaude, readCodex, readAntigravity].flatMap((read) => { try { return read({ hidden }); } catch (error) { console.error(error); return []; } });
+  };
   const changed = new vscode.EventEmitter();
   let chatIcons = {};
   try { chatIcons = writeIcons(vscode.Uri.joinPath(context.globalStorageUri, 'icons').fsPath); } catch (error) { console.error(error); }
@@ -74,26 +77,36 @@ function activate(context) {
   }
   const attachViews = () => Object.keys(VIEWS).map(attachView).every(Boolean);
 
-  function refresh() {
-    refreshedAt = Date.now();
-    // Only the focused window claims, so a repo open in two windows switches the one just brought forward.
-    const request = vscode.window.state.focused && claimOpenRequest(workspacePaths());
-    sessions = readSessions();
-    const snapshot = readTabs(vscode.window.tabGroups, sessions, workspacePaths());
+  function syncUi() {
+    const folders = workspacePaths();
+    const snapshot = readTabs(vscode.window.tabGroups, sessions, folders);
     visible = snapshot.visible;
     if (!opening) selection.observe(snapshot, sessions);
     seeVisible();
     sessions = order(sessions);
-    for (const name of Object.keys(VIEWS)) groups[name] = groupByRepo(ofKind(...VIEWS[name].kinds), workspacePaths());
+    const byKinds = new Map();
+    for (const name of Object.keys(VIEWS)) {
+      const kindsKey = VIEWS[name].kinds.join(',');
+      if (!byKinds.has(kindsKey)) byKinds.set(kindsKey, groupByRepo(ofKind(...VIEWS[name].kinds), folders));
+      groups[name] = byKinds.get(kindsKey);
+    }
     // Only what the lists and status bar show: a chat at work writes messages all the time, which changes none of it.
     const shown = (session) => [sessionKey(session), session.state, session.title, isUnseen(session), ago(session.updatedAt), session.size, session.activeAgents, session.cwd, session.pid];
-    const next = JSON.stringify([Object.values(groups).map((list) => list.map((group) => [group.key, group.current, group.sessions.map(shown)])), sessionKey(selection.current(sessions)), [...visible]]);
+    const next = JSON.stringify([[...byKinds.values()].map((list) => list.map((group) => [group.key, group.current, group.sessions.map(shown)])), sessionKey(selection.current(sessions)), [...visible]]);
     if (next !== signature) {
       signature = next;
       render();
       changed.fire();
     }
     highlight();
+  }
+
+  function refresh() {
+    refreshedAt = Date.now();
+    // Only the focused window claims, so a repo open in two windows switches the one just brought forward.
+    const request = vscode.window.state.focused && claimOpenRequest(workspacePaths());
+    sessions = readSessions();
+    syncUi();
     if (request) void switchTo(request.id, request.kind);
   }
 
@@ -101,11 +114,8 @@ function activate(context) {
   // verified as visible can automatically consume later completion badges.
   function seeVisible() {
     if (!vscode.window.state.focused || opening) return;
-    for (const session of sessions) {
-      if (!visible.has(sessionKey(session)) || !isUnseen(session)) continue;
-      seen(session);
-      session.seenAt = Date.now();
-    }
+    const toMark = sessions.filter((session) => visible.has(sessionKey(session)) && isUnseen(session));
+    if (toMark.length) markSeenList(toMark);
   }
 
   function marker(session) {
@@ -178,6 +188,20 @@ function activate(context) {
     } catch (error) { console.error(error); }
   }
 
+  function markSeenList(list) {
+    const codexIds = [];
+    const antigravityIds = [];
+    const now = Date.now();
+    for (const session of list) {
+      if (session.kind === 'codex' && markManyCodexSeen) codexIds.push(session.id);
+      else if (session.kind === 'antigravity' && markManyAntigravitySeen) antigravityIds.push(session.id);
+      else seen(session);
+      session.seenAt = now;
+    }
+    try { if (codexIds.length) markManyCodexSeen(codexIds, undefined, now); } catch (error) { console.error(error); }
+    try { if (antigravityIds.length) markManyAntigravitySeen(antigravityIds, undefined, now); } catch (error) { console.error(error); }
+  }
+
   function switchTo(id, kind) {
     const version = ++openVersion;
     opening = true;
@@ -218,7 +242,7 @@ function activate(context) {
   }
 
   function markAllSeen() {
-    sessions.filter(isUnseen).forEach(seen);
+    markSeenList(sessions.filter(isUnseen));
     refresh();
   }
 
@@ -263,10 +287,13 @@ function activate(context) {
     vscode.commands.registerCommand('claudeSessionStatus.markAllSeen', markAllSeen),
     vscode.commands.registerCommand('claudeSessionStatus.end', end),
     vscode.commands.registerCommand('claudeSessionStatus.showEnded', showEnded));
-  for (const event of [vscode.window.tabGroups?.onDidChangeTabs, vscode.window.tabGroups?.onDidChangeTabGroups,
-    vscode.window.onDidChangeWindowState, vscode.workspace.onDidChangeWorkspaceFolders]) {
-    if (event) context.subscriptions.push(event(refresh));
+  for (const event of [vscode.window.tabGroups?.onDidChangeTabs, vscode.window.tabGroups?.onDidChangeTabGroups]) {
+    if (event) context.subscriptions.push(event(syncUi));
   }
+  context.subscriptions.push(
+    vscode.window.onDidChangeWindowState((state) => { if (state.focused) refresh(); }),
+    vscode.workspace.onDidChangeWorkspaceFolders(refresh),
+  );
   refresh();
 }
 

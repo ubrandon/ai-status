@@ -1,7 +1,7 @@
 'use strict';
 const { folderFor } = require('./sessions');
 
-const sessionKey = (session) => session ? `${session.kind}:${session.id}` : '';
+const sessionKey = (session) => (session?.id ? `${session.kind}:${session.id}` : '');
 const normalized = (value) => (value ?? '').replace(/\s+/g, ' ').trim();
 
 function tabKind(tab) {

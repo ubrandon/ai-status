@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { parseProcesses, parseLsof, label, findServers, descendants, detectServers, detectGame, lastFirst, gameArgs, godotApp, runningFor, stopPlan, urlFor, serverKey, portOf } = require('../src/servers/servers');
+const { parseProcesses, parseLsof, portsOf, label, findServers, descendants, detectServers, detectGame, lastFirst, gameArgs, godotApp, runningFor, stopPlan, urlFor, serverKey, portOf, scan } = require('../src/servers/servers');
 
 function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'ai-status-'));
@@ -163,4 +163,22 @@ test('a server\'s port is its address\'s, or its scheme\'s own when the address 
   assert.equal(portOf('http://localhost'), 80);
   assert.equal(portOf('localhost:3000'), 3000);
   assert.equal(portOf('http://'), undefined);
+});
+
+test('symlinked repo roots match real cwds, malformed lsof names skip port 0, ppid cycles terminate, and empty roots skip scan', async () => {
+  const base = fs.realpathSync(tempDir());
+  const realRepo = path.join(base, 'real-repo');
+  const linkRepo = path.join(base, 'link-repo');
+  fs.mkdirSync(path.join(realRepo, 'site'), { recursive: true });
+  fs.symlinkSync(realRepo, linkRepo);
+
+  const processes = parseProcesses(`  10 20 node dev\n  20 10 node parent\n  30 1 /usr/local/bin/node ${realRepo}/site/server.js\n`);
+  const listening = new Map([[10, [3000]], [30, [4000]]]);
+  const cwds = new Map([[10, path.join(realRepo, 'site')], [30, path.join(realRepo, 'site')]]);
+  const found = findServers({ processes, listening, cwds, roots: [linkRepo] });
+  assert.equal(found.length, 2);
+  const definitions = [{ name: 'root', cwd: linkRepo }, { name: 'site', cwd: path.join(linkRepo, 'site') }];
+  assert.equal(runningFor(definitions[1], definitions, found).length, 2);
+  assert.deepEqual(portsOf(['no-colon', '*:0', '*:8080', '[::1]:4321']), [8080, 4321]);
+  assert.deepEqual(await scan([]), { processes: new Map(), servers: [] });
 });

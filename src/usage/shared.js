@@ -20,13 +20,17 @@ function readShared(id, dir = DIR) {
 }
 
 function writeShared(id, value, dir = DIR) {
+  let temporary;
   try {
     fs.mkdirSync(dir, { recursive: true });
     const file = cacheFile(id, dir);
-    const temporary = `${file}.${process.pid}.tmp`;
+    temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     fs.writeFileSync(temporary, JSON.stringify(value));
     fs.renameSync(temporary, file);
-  } catch { /* the next window to look reads again */ }
+  } catch {
+    if (temporary) try { fs.unlinkSync(temporary); } catch { /* never written */ }
+    /* the next window to look reads again */
+  }
 }
 
 // Returns a function that releases the claim when this window may read now, or undefined while another window reads.
@@ -73,4 +77,10 @@ function readerPid(id, dir = DIR) {
   try { return Number(fs.readFileSync(readerFile(id, dir), 'utf8')) || 0; } catch { return 0; }
 }
 
-module.exports = { DIR, LOCK_STALE_MS, readShared, writeShared, claim, due, noteReader, readerPid };
+function clearReader(id, pid, dir = DIR) {
+  try {
+    if (!pid || readerPid(id, dir) === pid) fs.unlinkSync(readerFile(id, dir));
+  } catch { /* already gone */ }
+}
+
+module.exports = { DIR, LOCK_STALE_MS, readShared, writeShared, claim, due, noteReader, readerPid, clearReader };

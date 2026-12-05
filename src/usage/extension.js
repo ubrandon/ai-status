@@ -4,7 +4,7 @@ const { discover, readUsage } = require('./client');
 const { discoverClaude, readClaudeUsage } = require('./claude-client');
 const { discoverAntigravity, readAntigravityUsage } = require('./antigravity-client');
 const { windows, buckets, windowLabel, summarize, resetsIn } = require('./usage');
-const { readShared, writeShared, claim, due, noteReader } = require('./shared');
+const { readShared, writeShared, claim, due, noteReader, clearReader } = require('./shared');
 
 // How often each window looks at the shared answer; only one reads again once it's due.
 const CHECK_MS = 30 * 1000;
@@ -84,26 +84,35 @@ function createIndicator(context, provider) {
   // Reads again only when the shared answer is due, and only in one window at a time; a click reads at once.
   async function refresh(force = false) {
     if (busy || disposed) return;
+    const shared = readShared(provider.id);
     if (!force) {
-      const shared = readShared(provider.id);
       adopt(shared);
       // Drawn again even with nothing new, so the reset countdown and the stale mark follow the clock.
       if (!due(shared, refreshMs())) { if (!disposed) render(); return; }
+    } else if (shared && shared.at > adoptedAt) {
+      adoptedAt = shared.at;
+      if (shared.snapshot) snapshot = shared.snapshot;
+      failures = shared.failures || 0;
     }
     const release = claim(provider.id) ?? (force ? () => {} : undefined);
     if (elsewhere !== !release) { elsewhere = !release; render(); }
     if (!release) return;
     busy = true;
     controller = new AbortController();
+    let spawnedPid = 0;
     render();
     try {
       const binary = await provider.discover(vscode.workspace.getConfiguration(prefix).get('executablePath', ''));
-      snapshot = await provider.read(binary, { signal: controller.signal, onSpawn: (pid) => noteReader(provider.id, pid) });
+      snapshot = await provider.read(binary, {
+        signal: controller.signal,
+        onSpawn: (pid) => { spawnedPid = pid; noteReader(provider.id, pid); },
+      });
       error = undefined;
       failures = 0;
     } catch (failure) { error = failure.message; failures += 1; }
     finally {
       busy = false;
+      if (spawnedPid) clearReader?.(provider.id, spawnedPid);
       if (!disposed) {
         adoptedAt = Date.now();
         writeShared(provider.id, { at: adoptedAt, snapshot, error, failures });
@@ -123,7 +132,10 @@ function createIndicator(context, provider) {
     vscode.commands.registerCommand(`${prefix}.openDashboard`, () => vscode.env.openExternal(vscode.Uri.parse(provider.dashboard))),
     vscode.commands.registerCommand(`${prefix}.settings`, () => vscode.commands.executeCommand('workbench.action.openSettings', '@ext:local-tools.ai-status')),
     vscode.workspace.onDidChangeConfiguration(event => {
-      if (event.affectsConfiguration(prefix)) { schedule(); refresh(true); }
+      if (event.affectsConfiguration(prefix)) {
+        schedule();
+        refresh(event.affectsConfiguration(`${prefix}.executablePath`));
+      }
     }),
     { dispose() { disposed = true; clearInterval(timer); controller?.abort(); } }
   );

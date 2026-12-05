@@ -42,6 +42,52 @@ function createProcessStarts({ interval = PROCESS_CHECK_MS, list = listStarts, n
   };
 }
 
+function listTable(done) {
+  execFile('ps', ['-axww', '-o', 'pid=,lstart=,command='], { env: ENV, maxBuffer: 32 * 1024 * 1024 }, (error, stdout) => done(error ? undefined : stdout));
+}
+
+function parseProcessTable(text) {
+  const table = new Map();
+  for (const line of text.split('\n')) {
+    const match = /^\s*(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    table.set(pid, { pid, start: normalize(match[2]), command: match[3] });
+  }
+  return table;
+}
+
+// Single background `ps -axww -o pid=,lstart=,command=` snapshot shared by Claude start-time checks and Codex server checks.
+function createProcessTable({ interval = PROCESS_CHECK_MS, list = listTable, now = Date.now } = {}) {
+  let table;
+  let takenAt = 0;
+  let requestedAt = 0;
+  let pending = false;
+  function refresh() {
+    if (!pending && now() - requestedAt >= interval) {
+      pending = true;
+      const at = now();
+      requestedAt = at;
+      list((text) => {
+        pending = false;
+        if (typeof text === 'string') [table, takenAt] = [parseProcessTable(text), at];
+      });
+    }
+  }
+  return {
+    startOf(pid, since = 0) {
+      refresh();
+      return table && takenAt > since ? { start: table.get(pid)?.start } : undefined;
+    },
+    snapshot() {
+      refresh();
+      return table;
+    },
+  };
+}
+
+const sharedProcessTable = createProcessTable();
+
 // One process's start time, read at once: checked before stopping it.
 function startNow(pid) {
   try {
@@ -49,4 +95,4 @@ function startNow(pid) {
   } catch { return undefined; }
 }
 
-module.exports = { normalize, parseStarts, createProcessStarts, startNow };
+module.exports = { normalize, parseStarts, parseProcessTable, createProcessStarts, createProcessTable, sharedProcessTable, startNow };

@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { writeAtomic } = require('./sessions');
 
 // A chat's icon in the combined list: its state, large, with a small mark on the corner for which assistant it is.
 // A tree item has one icon, so both are drawn into one 16 px picture, for each theme.
@@ -65,7 +66,11 @@ function writeIcons(dir) {
     for (const state of STATES) {
       files[`${kind}-${state}`] = Object.fromEntries(Object.keys(NEUTRAL).map((theme) => {
         const file = path.join(dir, `${kind}-${state}-${theme}.svg`);
-        fs.writeFileSync(file, chatIcon(kind, state, theme));
+        const content = chatIcon(kind, state, theme);
+        try {
+          if (fs.readFileSync(file, 'utf8') === content) return [theme, file];
+        } catch { /* missing or unreadable */ }
+        writeAtomic(file, content);
         return [theme, file];
       }));
     }

@@ -11,6 +11,7 @@ const {
   parseWorkspaceCwd,
   parseTimestamp,
   markAntigravitySeen,
+  markManyAntigravitySeen,
 } = require('../src/sessions/antigravity');
 const { hideSession, isUnseen } = require('../src/sessions/sessions');
 const { STATES, writeIcons } = require('../src/sessions/icons');
@@ -164,4 +165,39 @@ test('icons include Antigravity for every state and theme', () => {
     assert.match(svg, /#669DF6/);
     assert.equal(svg.includes('animateTransform'), state === 'working');
   }
+});
+
+test('Antigravity reader caches parsed DB state across unchanged ticks and rejects oversized varints', () => {
+  const dir = makeTemp();
+  const now = Date.parse('2026-11-19T03:10:00Z');
+  const hiddenFile = path.join(dir, 'hidden.json');
+  const seenFile = path.join(dir, 'seen.json');
+  createSummaryDb(dir, [
+    { id: 'c1', title: 'One', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 5, modified: '2026-11-19 03:05:00+00:00' },
+    { id: 'c2', title: 'Two', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 5, modified: '2026-11-19 03:05:00+00:00' },
+  ]);
+  let reads = 0;
+  const orig = require('../src/sessions/antigravity');
+  const read = orig.createAntigravityReader({
+    dir,
+    hiddenFile,
+    seenFile,
+    running: () => true,
+    readRows: (dbFile) => {
+      reads++;
+      const db = new DatabaseSync(dbFile, { readOnly: true });
+      try { return db.prepare('SELECT * FROM conversation_summaries').all(); } finally { db.close(); }
+    },
+    now: () => now,
+  });
+  assert.equal(read().length, 2);
+  assert.equal(read().length, 2);
+  assert.equal(reads, 1);
+
+  markManyAntigravitySeen(['c1', 'c2'], seenFile, now);
+  assert.equal(read().filter((s) => isUnseen(s)).length, 0);
+  assert.equal(reads, 1);
+
+  // Oversized 6-byte varint tag must return false instead of looping/wrapping shift.
+  assert.equal(hasWaitingSteps(Buffer.from([0x80, 0x80, 0x80, 0x80, 0x80, 0x01])), false);
 });

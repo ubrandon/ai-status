@@ -38,7 +38,9 @@ function run(context) {
   let running = [];
   let processes = new Map();
   let polledAt = 0;
-  let busy = false;
+  let inflight = null;
+  let disposed = false;
+  const stopTimers = new Set();
 
   function roots() {
     return (vscode.workspace.workspaceFolders ?? []).filter(({ uri }) => uri.scheme === 'file').map(({ uri }) => uri.fsPath);
@@ -53,25 +55,33 @@ function run(context) {
     gameInfo = roots().map((root) => detectGame(root)).find(Boolean);
     for (const [key, item] of items) if (!definitions.some((definition) => serverKey(definition) === key)) { item.dispose(); items.delete(key); }
     definitions.forEach((definition, index) => {
-      if (items.has(serverKey(definition))) return;
-      const item = vscode.window.createStatusBarItem(`aiStatus.server.${definition.name}`, vscode.StatusBarAlignment.Left, PRIORITY - 1 - index);
+      const key = serverKey(definition);
+      if (items.has(key)) return;
+      const item = vscode.window.createStatusBarItem(`aiStatus.server.${key.replace(/\n/g, ':')}`, vscode.StatusBarAlignment.Left, PRIORITY - 1 - index);
       item.name = `Server: ${definition.name}`;
-      items.set(serverKey(definition), item);
+      items.set(key, item);
     });
     render();
   }
 
   async function poll(force = false) {
+    if (disposed) return;
+    if (inflight) {
+      if (!force) return;
+      await inflight;
+      if (disposed) return;
+    }
     const now = Date.now();
     const wait = !vscode.window.state.focused ? UNFOCUSED_POLL_MS : starting.size ? POLL_MS : IDLE_POLL_MS;
     // Half a step of slack, as a timer never lands exactly on its step.
-    if (busy || (!force && now - polledAt < wait - POLL_MS / 2)) return;
-    busy = true;
+    if (!force && now - polledAt < wait - POLL_MS / 2) return;
     polledAt = now;
-    try {
+    const current = (async () => {
       ({ processes, servers: running } = await scan(roots()));
-    } finally { busy = false; }
-    render();
+    })();
+    inflight = current;
+    try { await current; } finally { if (inflight === current) inflight = null; }
+    if (!disposed) render();
   }
 
   function render() {
@@ -153,7 +163,7 @@ function run(context) {
       if (definition.stop === 'interrupt' && terminal && !terminal.exitStatus) shells.set(definition, await terminal.processId);
     }
     const { interrupted, signalled } = stopPlan(stopped, definitions, shells, processes);
-    for (const definition of interrupted) terminals.get(serverKey(definition)).sendText('\u0003', false);
+    for (const definition of interrupted) terminals.get(serverKey(definition))?.sendText('\u0003', false);
     stop(signalled, processes);
     for (const definition of definitions) {
       if (shells.has(definition) || !runningFor(definition, definitions, signalled).length) continue;
@@ -161,9 +171,13 @@ function run(context) {
       terminals.delete(serverKey(definition));
     }
     vscode.window.setStatusBarMessage(`Stopping ${stopped.map((server) => server.name).join(', ')}`, 4000);
-    setTimeout(() => poll(true), 800);
-    setTimeout(() => poll(true), 3500);
-    if (interrupted.length) setTimeout(() => poll(true), 15000);
+    const schedulePoll = (delay) => {
+      const handle = setTimeout(() => { stopTimers.delete(handle); poll(true); }, delay);
+      stopTimers.add(handle);
+    };
+    schedulePoll(800);
+    schedulePoll(3500);
+    if (interrupted.length) schedulePoll(15000);
   }
 
   async function show(key) {
@@ -225,13 +239,30 @@ function run(context) {
     vscode.window.setStatusBarMessage(`Launching ${path.basename(info.root)}${mode ? ` (${mode.name})` : ''}…`, 4000);
   }
 
-  const watchers = roots().map((root) => vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '{package.json,*/package.json,project.godot,.vscode/ai-status.json}')));
-  for (const watcher of watchers) [watcher.onDidCreate, watcher.onDidChange, watcher.onDidDelete].forEach((event) => context.subscriptions.push(event(detect)));
+  let watchers = [];
+  let watcherDisposables = [];
+  function watchFolders() {
+    watcherDisposables.forEach((d) => d.dispose());
+    watchers.forEach((w) => w.dispose());
+    watchers = roots().map((root) => vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '{package.json,*/package.json,project.godot,.vscode/ai-status.json}')));
+    watcherDisposables = watchers.flatMap((watcher) => [watcher.onDidCreate, watcher.onDidChange, watcher.onDidDelete].map((event) => event(detect)));
+  }
+  watchFolders();
 
   const timer = setInterval(poll, POLL_MS);
-  context.subscriptions.push(toggle, game, ...watchers,
-    { dispose: () => { clearInterval(timer); items.forEach((item) => item.dispose()); } },
-    vscode.workspace.onDidChangeWorkspaceFolders(() => { detect(); poll(true); }),
+  context.subscriptions.push(toggle, game,
+    {
+      dispose: () => {
+        disposed = true;
+        clearInterval(timer);
+        stopTimers.forEach(clearTimeout);
+        stopTimers.clear();
+        watcherDisposables.forEach((d) => d.dispose());
+        watchers.forEach((w) => w.dispose());
+        items.forEach((item) => item.dispose());
+      },
+    },
+    vscode.workspace.onDidChangeWorkspaceFolders(() => { watchFolders(); detect(); poll(true); }),
     vscode.window.onDidChangeWindowState((state) => state.focused && poll(true)),
     vscode.window.onDidCloseTerminal((closed) => { for (const [key, terminal] of terminals) if (terminal === closed) terminals.delete(key); }),
     vscode.commands.registerCommand('aiStatus.servers.toggle', toggleServers),

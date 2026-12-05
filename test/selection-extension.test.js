@@ -17,7 +17,7 @@ const deferred = () => { let resolve, reject; const promise = new Promise((yes, 
 const chat = (id, extra = {}) => ({ id, kind: 'claude', title: `Chat ${id}`, cwd: '/git/mine', state: 'done', seenAt: 0, updatedAt: 1000, ...extra });
 
 function fixture(initial, initialTabs = []) {
-  const state = { sessions: initial, marks: [], errors: [], opened: [], views: [], intervals: [], open: async () => undefined };
+  const state = { sessions: initial, marks: [], reads: 0, errors: [], opened: [], views: [], intervals: [], open: async () => undefined };
   const commands = new Map();
   const tabsChanged = new EventEmitter();
   const groupsChanged = new EventEmitter();
@@ -57,7 +57,7 @@ function fixture(initial, initialTabs = []) {
     setInterval: (fn) => { state.intervals.push(fn); return fn; }, clearInterval() {},
     require: (id) => {
       if (id === 'vscode') return vscode;
-      if (id === './sessions') return { ...helpers, createReader: () => () => state.sessions.filter((s) => s.kind === 'claude').map((s) => ({ ...s })), markSeen: seen, claimOpenRequest: () => undefined, requestOpen() {} };
+      if (id === './sessions') return { ...helpers, createReader: () => () => { state.reads++; return state.sessions.filter((s) => s.kind === 'claude').map((s) => ({ ...s })); }, markSeen: seen, claimOpenRequest: () => undefined, requestOpen() {} };
       if (id === './codex') return { createCodexReader: () => () => state.sessions.filter((s) => s.kind === 'codex').map((s) => ({ ...s })), markCodexSeen: seen };
       if (id === './antigravity') return { createAntigravityReader: () => () => state.sessions.filter((s) => s.kind === 'antigravity').map((s) => ({ ...s })), markAntigravitySeen: seen };
       if (id === './icons') return { writeIcons: () => ({}) };
@@ -322,5 +322,24 @@ test('a chat opened from the list that then ends lets the open tab be followed a
   app.sessions = [a, c]; app.tick(); await settle();
   tab.label = c.title; app.tick(); await settle();
   assert.equal(app.selected(), 'c');
+  app.dispose();
+});
+
+test('switching tabs and unfocusing the window do not trigger disk session reads', async () => {
+  const a = chat('a'); const b = chat('b');
+  const app = fixture([a, b]);
+  await settle();
+  assert.equal(app.reads, 1);
+
+  const tab = claudeTab(b.title);
+  app.tabs([group(tab)]);
+  app.focus(false);
+  await settle();
+  assert.equal(app.reads, 1);
+  assert.equal(app.selected(), 'b');
+
+  app.focus(true);
+  await settle();
+  assert.equal(app.reads, 2);
   app.dispose();
 });

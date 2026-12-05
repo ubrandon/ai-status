@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { RECENT_MS, readHidden, repoName, writeAtomic } = require('./sessions');
+const { sharedProcessTable } = require('./process');
 const { readerPid } = require('../usage/shared');
 
 const CODEX_DIR = path.join(os.homedir(), '.codex');
@@ -23,8 +24,8 @@ function readRange(file, start, end) {
   const fd = fs.openSync(file, 'r');
   try {
     const buffer = Buffer.alloc(Math.max(0, end - start));
-    fs.readSync(fd, buffer, 0, buffer.length, start);
-    return buffer;
+    const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, start);
+    return bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead);
   } finally { fs.closeSync(fd); }
 }
 
@@ -44,7 +45,7 @@ function parseMeta(text) {
 function parseRollout(text) {
   const info = {};
   for (const raw of text.split('\n')) {
-    if (!raw) continue;
+    if (!raw || !raw.includes('"event_msg"')) continue;
     let entry;
     try { entry = JSON.parse(raw); } catch { continue; }
     if (entry.type !== 'event_msg') continue;
@@ -68,15 +69,23 @@ function findLastTurn(file, end) {
   for (let stop = end; stop > 0; stop -= SCAN_BYTES) {
     const start = Math.max(0, stop - SCAN_BYTES - overlap);
     const chunk = readRange(file, start, stop);
-    const at = Math.max(...TURN_MARKERS.map((marker) => chunk.lastIndexOf(marker)));
-    if (at < 0) continue;
-    const lineStart = chunk.lastIndexOf(0x0a, at) + 1;
-    const lineEnd = chunk.indexOf(0x0a, at);
-    const text = lineStart > 0 && lineEnd >= 0
-      ? chunk.subarray(lineStart, lineEnd).toString('utf8')
-      : readLine(file, start + at);
-    const { turn, turnAt } = parseRollout(text);
-    if (turn) return { turn, turnAt };
+    let limit = chunk.length;
+    while (limit > 0) {
+      let at = -1;
+      for (const marker of TURN_MARKERS) {
+        const idx = chunk.lastIndexOf(marker, limit - 1);
+        if (idx > at) at = idx;
+      }
+      if (at < 0) break;
+      const lineStart = chunk.lastIndexOf(0x0a, at) + 1;
+      const lineEnd = chunk.indexOf(0x0a, at);
+      const text = lineStart > 0 && lineEnd >= 0
+        ? chunk.subarray(lineStart, lineEnd).toString('utf8')
+        : readLine(file, start + at);
+      const { turn, turnAt } = parseRollout(text);
+      if (turn) return turn === 'working' ? { turn, turnAt, startedAt: turnAt } : { turn, turnAt };
+      limit = lineStart > 0 ? lineStart - 1 : 0;
+    }
   }
   return {};
 }
@@ -118,11 +127,16 @@ function serverStarts(text, skip = 0) {
 function createProcessWatch({ interval = PROCESS_CHECK_MS, reader = () => readerPid('codex') } = {}) {
   let starts;
   let checkedAt = 0;
+  let pending = false;
   const codexRunning = () => {
-    if (Date.now() - checkedAt >= interval) {
+    if (!pending && Date.now() - checkedAt >= interval) {
+      pending = true;
       checkedAt = Date.now();
       execFile('ps', ['-axww', '-o', 'pid=,lstart=,command='], { env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 32 * 1024 * 1024 },
-        (error, stdout) => { if (!error) starts = serverStarts(stdout, reader()); });
+        (error, stdout) => {
+          pending = false;
+          if (!error) starts = serverStarts(stdout, reader());
+        });
     }
     return !starts || starts.length > 0;
   };
@@ -130,8 +144,34 @@ function createProcessWatch({ interval = PROCESS_CHECK_MS, reader = () => reader
   return codexRunning;
 }
 
+function createSharedProcessWatch(reader = () => readerPid('codex')) {
+  const codexRunning = () => {
+    const table = sharedProcessTable.snapshot();
+    if (!table) return true;
+    const skip = reader();
+    for (const proc of table.values()) {
+      if (proc.pid !== skip && SERVER.test(proc.command)) return true;
+    }
+    return false;
+  };
+  codexRunning.oldest = () => {
+    const table = sharedProcessTable.snapshot();
+    if (!table) return 0;
+    const skip = reader();
+    let oldest = Infinity;
+    for (const proc of table.values()) {
+      if (proc.pid !== skip && SERVER.test(proc.command)) {
+        const ms = Date.parse(proc.start) || 0;
+        if (ms < oldest) oldest = ms;
+      }
+    }
+    return oldest === Infinity ? 0 : oldest;
+  };
+  return codexRunning;
+}
+
 // Lists recent Codex chats from its rollouts, read incrementally: a long chat's rollout runs to tens of MB.
-function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_FILE, running = createProcessWatch(), now = Date.now } = {}) {
+function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_FILE, running = createSharedProcessWatch(), now = Date.now } = {}) {
   const rollouts = new Map();
   let index = { mtimeMs: -1, size: -1, names: new Map() };
 
@@ -168,10 +208,19 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
           cached.info = mergeInfo({ firstPrompt: parseRollout(head.slice(0, head.lastIndexOf('\n') + 1)).firstPrompt }, info);
         }
       } else if (cached.meta && (!cached.meta.subagent || cached.meta.parentId) && stat.size > cached.parsedTo) {
-        const added = readRange(file, cached.parsedTo, stat.size);
-        const whole = added.lastIndexOf(0x0a) + 1;
-        cached.info = mergeInfo(cached.info, parseRollout(added.subarray(0, whole).toString('utf8')));
-        cached.parsedTo += whole;
+        if (stat.size - cached.parsedTo > 4 * SCAN_BYTES) {
+          const start = Math.max(0, stat.size - TAIL_BYTES);
+          const tail = readRange(file, start, stat.size);
+          const info = parseRollout(dropPartialFirst(tail, start));
+          if (!info.turn && start > 0) Object.assign(info, findLastTurn(file, start));
+          cached.info = mergeInfo(cached.info, info);
+          cached.parsedTo = Math.max(cached.parsedTo, start + tail.lastIndexOf(0x0a) + 1);
+        } else {
+          const added = readRange(file, cached.parsedTo, stat.size);
+          const whole = added.lastIndexOf(0x0a) + 1;
+          cached.info = mergeInfo(cached.info, parseRollout(added.subarray(0, whole).toString('utf8')));
+          cached.parsedTo += whole;
+        }
       }
       Object.assign(cached, { mtimeMs: stat.mtimeMs, size: stat.size });
       rollouts.set(file, cached);
@@ -182,7 +231,8 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
   function recentRollouts() {
     const found = [];
     for (let day = 0; day < DAYS_BACK; day++) {
-      const date = new Date(now() - day * 24 * 60 * 60 * 1000);
+      const date = new Date(now());
+      date.setDate(date.getDate() - day);
       const folder = path.join(codexDir, 'sessions', String(date.getFullYear()), pad(date.getMonth() + 1), pad(date.getDate()));
       let names;
       try { names = fs.readdirSync(folder).filter((name) => name.endsWith('.jsonl')); } catch { continue; }
@@ -198,9 +248,9 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
     return found;
   }
 
-  return function readCodexSessions() {
+  return function readCodexSessions(options = {}) {
     const since = now() - RECENT_MS;
-    const hidden = readHidden(hiddenFile);
+    const hidden = options.hidden ?? readHidden(hiddenFile);
     const seen = readSeen(seenFile);
     const names = threadNames();
     const live = running();
@@ -209,7 +259,10 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
     const oldest = running.oldest?.() || 0;
     const cutOff = (info) => info.turn === 'working' && oldest > 0 && info.turnAt > 0 && info.turnAt < oldest;
     const sessions = [];
-    const entries = recentRollouts().map(({ file, stat }) => ({ ...rolloutInfo(file, stat), stat }));
+    const recent = recentRollouts();
+    const liveFiles = new Set(recent.map((item) => item.file));
+    for (const file of rollouts.keys()) if (!liveFiles.has(file)) rollouts.delete(file);
+    const entries = recent.map(({ file, stat }) => ({ ...rolloutInfo(file, stat), stat }));
     const children = new Map();
     for (const entry of entries) {
       if (!entry.meta?.parentId) continue;
@@ -275,10 +328,16 @@ function readSeen(file = SEEN_FILE) {
 }
 
 // Codex chats have no status file to carry seenAt, so it lives in a list beside the hidden one; old entries are pruned.
-function markCodexSeen(id, file = SEEN_FILE, now = Date.now()) {
+function markManyCodexSeen(ids, file = SEEN_FILE, now = Date.now()) {
+  if (!ids.length) return;
   const seen = Object.fromEntries(Object.entries(readSeen(file)).filter(([, at]) => now - at < RECENT_MS));
-  seen[id] = now;
+  for (const id of ids) seen[id] = now;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   writeAtomic(file, JSON.stringify(seen));
 }
 
-module.exports = { createCodexReader, createProcessWatch, serverStarts, parseRollout, parseMeta, markCodexSeen };
+function markCodexSeen(id, file = SEEN_FILE, now = Date.now()) {
+  markManyCodexSeen([id], file, now);
+}
+
+module.exports = { createCodexReader, createProcessWatch, serverStarts, parseRollout, parseMeta, readLine, findLastTurn, markCodexSeen, markManyCodexSeen };

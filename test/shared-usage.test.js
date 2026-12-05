@@ -45,6 +45,10 @@ test('an answer is read again once due, sooner after a failure', () => {
   shared.noteReader('codex', 4321, dir);
   assert.equal(shared.readerPid('codex', dir), 4321);
   assert.equal(shared.readerPid('claude', dir), 0);
+  shared.clearReader('codex', 9999, dir);
+  assert.equal(shared.readerPid('codex', dir), 4321);
+  shared.clearReader('codex', 4321, dir);
+  assert.equal(shared.readerPid('codex', dir), 0);
 });
 
 // Two VS Code windows of the extension, with Claude and Codex replaced by counted fakes.

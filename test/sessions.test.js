@@ -394,3 +394,29 @@ test('a repo at work sits above repos whose chats are only finished or closed', 
   ]);
   assert.deepEqual(groupByRepo(sessions, ['/git/mine']).map(({ name }) => name), ['mine', 'other', 'game', 'web', 'api']);
 });
+
+test('hideSession and requestOpen create missing parent directories, and folderFor handles root path', () => {
+  const dir = tempDir();
+  const hiddenFile = path.join(dir, 'nested', 'hidden.json');
+  const openFile = path.join(dir, 'deep', 'open.json');
+  hideSession('chat', hiddenFile, 5);
+  requestOpen({ id: 'chat', kind: 'claude', cwd: '/git/repo' }, openFile, 5);
+  assert.equal(JSON.parse(fs.readFileSync(hiddenFile, 'utf8')).chat, 5);
+  assert.equal(JSON.parse(fs.readFileSync(openFile, 'utf8')).id, 'chat');
+  assert.equal(folderFor('/git/repo', ['/']), '/');
+});
+
+test('parseTranscriptTail pre-filtering handles customTitle, aiTitle, lastPrompt, and sidechains', () => {
+  const text = [
+    line({ type: 'ai-title', aiTitle: 'AI Title' }),
+    line({ type: 'last-prompt', lastPrompt: 'do work' }),
+    line({ type: 'progress', data: 'ignored' }),
+    user('real user prompt'),
+    line({ type: 'assistant', isSidechain: true, timestamp: '2026-10-12T20:00:00Z', message: { role: 'assistant', content: 'side' } }),
+    line({ type: 'custom-title', customTitle: 'Custom Title' }),
+  ].join('\n');
+  const parsed = parseTranscriptTail(text);
+  assert.equal(parsed.title, 'Custom Title');
+  assert.equal(parsed.lastPrompt, 'do work');
+  assert.equal(parsed.interrupted, false);
+});

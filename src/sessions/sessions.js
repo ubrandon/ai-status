@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { normalize, createProcessStarts, startNow } = require('./process');
+const { normalize, sharedProcessTable, startNow } = require('./process');
 
 const STATUS_DIR = path.join(os.homedir(), '.claude', 'session-status');
 const PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
@@ -19,12 +19,12 @@ const ALWAYS_SHOWN = new Set(['working', 'waiting']);
 // A chat's leftover files (its lock, seen mark, half-written temporaries) once nothing has touched them for this long.
 const LEFTOVER_MS = 60 * 60 * 1000;
 const SWEEP_MS = 10 * 60 * 1000;
-const processStarts = createProcessStarts();
+const OLD_STAT_MS = 30 * 1000;
 
 // Alive only if a process has the number and, when the hook recorded its start time, started then: numbers are reused,
 // so a chat left behind by a crash would otherwise show as running, and End could stop whatever has its number now.
 // A record with no process to check (the hook couldn't name one) counts as running for a day after its last change.
-function isAlive(pid, record, startOf = processStarts, now = Date.now()) {
+function isAlive(pid, record, startOf = sharedProcessTable.startOf, now = Date.now()) {
   if (!Number.isInteger(pid) || pid <= 1) return !record?.at || now - record.at * 1000 < RECENT_MS;
   try { process.kill(pid, 0); } catch (error) { if (error.code !== 'EPERM') return false; }
   const expected = normalize(record?.pidStart);
@@ -61,9 +61,11 @@ function readTail(file, bytes = TAIL_BYTES) {
     const { size } = fs.fstatSync(fd);
     const start = Math.max(0, size - bytes);
     const buffer = Buffer.alloc(size - start);
-    fs.readSync(fd, buffer, 0, buffer.length, start);
-    const text = buffer.toString('utf8');
-    return start > 0 ? text.slice(text.indexOf('\n') + 1) : text;
+    const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, start);
+    const text = buffer.toString('utf8', 0, bytesRead);
+    if (start <= 0) return text;
+    const nl = text.indexOf('\n');
+    return nl < 0 ? '' : text.slice(nl + 1);
   } finally { fs.closeSync(fd); }
 }
 
@@ -84,10 +86,19 @@ function writeAtomic(file, text) {
 function parseTranscriptTail(text) {
   let customTitle, aiTitle, lastPrompt, lastMessage;
   const lines = text.split('\n');
-  for (let i = lines.length - 1; i >= 0 && !(customTitle && aiTitle && lastPrompt && lastMessage); i--) {
-    if (!lines[i]) continue;
+  for (let i = lines.length - 1; i >= 0 && !(customTitle && lastPrompt && lastMessage); i--) {
+    const line = lines[i];
+    if (!line) continue;
+    if (lastMessage) {
+      if (!((!customTitle && line.includes('"customTitle"'))
+        || (!customTitle && !aiTitle && line.includes('"aiTitle"'))
+        || (!lastPrompt && line.includes('"lastPrompt"')))) continue;
+    } else if (!line.includes('"user"') && !line.includes('"assistant"')
+      && !line.includes('"customTitle"') && !line.includes('"aiTitle"') && !line.includes('"lastPrompt"')) {
+      continue;
+    }
     let entry;
-    try { entry = JSON.parse(lines[i]); } catch { continue; }
+    try { entry = JSON.parse(line); } catch { continue; }
     if (!customTitle && entry.customTitle) customTitle = entry.customTitle;
     if (!aiTitle && entry.aiTitle) aiTitle = entry.aiTitle;
     if (!lastPrompt && entry.lastPrompt) lastPrompt = entry.lastPrompt;
@@ -116,6 +127,9 @@ function mergeInfo(earlier, newer) {
 // Lists today's chats from Claude's transcripts, with live state from the hook's status files layered on top.
 function createReader({ dir = STATUS_DIR, projectsDir = PROJECTS_DIR, hiddenFile = HIDDEN_FILE, alive = isAlive, tail = readTail, now = Date.now } = {}) {
   const transcripts = new Map();
+  const projectFiles = new Map();
+  const fileStats = new Map();
+  let projectsCache = { mtimeMs: -1, names: [] };
   let sweptAt = 0;
 
   function transcriptInfo(file, stat) {
@@ -125,28 +139,60 @@ function createReader({ dir = STATUS_DIR, projectsDir = PROJECTS_DIR, hiddenFile
       if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.info;
       let info = parseTranscriptTail(tail(file, TAIL_BYTES));
       if (cached) info = mergeInfo(cached.info, info);
-      else for (let bytes = TAIL_BYTES * 8; !complete(info) && bytes / 8 < size && bytes <= MAX_TAIL_BYTES; bytes *= 8) info = parseTranscriptTail(tail(file, bytes));
+      for (let bytes = TAIL_BYTES * 8; !complete(info) && bytes / 8 < size && bytes <= MAX_TAIL_BYTES; bytes *= 8) {
+        const older = parseTranscriptTail(tail(file, bytes));
+        info = cached ? mergeInfo(cached.info, older) : older;
+      }
       transcripts.set(file, { mtimeMs, size, info });
       return info;
     } catch { return {}; }
   }
 
   // Claude rewrites old transcripts (e.g. on reload), so mtime only pre-filters; the last message time decides.
-  function recentTranscripts(since) {
+  function recentTranscripts(since, currentTime) {
     const found = new Map();
-    let projects;
-    try { projects = fs.readdirSync(projectsDir); } catch { return found; }
-    for (const project of projects) {
+    const seenFiles = new Set();
+    let rootStat;
+    try { rootStat = fs.statSync(projectsDir); } catch {
+      projectsCache = { mtimeMs: -1, names: [] };
+      projectFiles.clear();
+      return { found, seenFiles };
+    }
+    if (rootStat.mtimeMs !== projectsCache.mtimeMs) {
       let names;
-      try { names = fs.readdirSync(path.join(projectsDir, project)).filter((name) => name.endsWith('.jsonl')); } catch { continue; }
-      for (const name of names) {
-        const file = path.join(projectsDir, project, name);
-        let stat;
-        try { stat = fs.statSync(file); } catch { continue; }
+      try { names = fs.readdirSync(projectsDir); } catch { return { found, seenFiles }; }
+      projectsCache = { mtimeMs: rootStat.mtimeMs, names };
+    }
+    const activeProjects = new Set(projectsCache.names);
+    for (const cachedProject of projectFiles.keys()) {
+      if (!activeProjects.has(cachedProject)) projectFiles.delete(cachedProject);
+    }
+    for (const project of projectsCache.names) {
+      const projectDir = path.join(projectsDir, project);
+      let dirStat;
+      try { dirStat = fs.statSync(projectDir); } catch { projectFiles.delete(project); continue; }
+      let entry = projectFiles.get(project);
+      let dirChanged = false;
+      if (!entry || entry.mtimeMs !== dirStat.mtimeMs) {
+        let names;
+        try { names = fs.readdirSync(projectDir).filter((name) => name.endsWith('.jsonl')); } catch { continue; }
+        entry = { mtimeMs: dirStat.mtimeMs, names };
+        projectFiles.set(project, entry);
+        dirChanged = true;
+      }
+      for (const name of entry.names) {
+        const file = path.join(projectDir, name);
+        seenFiles.add(file);
+        const cachedStat = fileStats.get(file);
+        let stat = cachedStat?.stat;
+        if (!cachedStat || dirChanged || stat.mtimeMs >= since || currentTime - cachedStat.checkedAt >= OLD_STAT_MS || currentTime < cachedStat.checkedAt) {
+          try { stat = fs.statSync(file); } catch { fileStats.delete(file); continue; }
+          fileStats.set(file, { stat, checkedAt: currentTime });
+        }
         if (stat.mtimeMs >= since) found.set(path.basename(name, '.jsonl'), { file, stat });
       }
     }
-    return found;
+    return { found, seenFiles };
   }
 
   function liveRecords() {
@@ -163,15 +209,20 @@ function createReader({ dir = STATUS_DIR, projectsDir = PROJECTS_DIR, hiddenFile
     return records;
   }
 
-  return function readSessions() {
-    const since = now() - RECENT_MS;
-    if (now() - sweptAt >= SWEEP_MS) {
-      sweptAt = now();
+  return function readSessions(options = {}) {
+    const currentTime = now();
+    const since = currentTime - RECENT_MS;
+    if (currentTime - sweptAt >= SWEEP_MS) {
+      sweptAt = currentTime;
       sweepLeftovers(dir, sweptAt);
     }
     const records = liveRecords();
-    const found = recentTranscripts(since);
-    const hidden = readHidden(hiddenFile);
+    const { found, seenFiles } = recentTranscripts(since, currentTime);
+    const liveFiles = new Set(seenFiles);
+    for (const record of records.values()) if (record.transcript) liveFiles.add(record.transcript);
+    for (const file of fileStats.keys()) if (!seenFiles.has(file)) fileStats.delete(file);
+    for (const file of transcripts.keys()) if (!liveFiles.has(file)) transcripts.delete(file);
+    const hidden = options.hidden ?? readHidden(hiddenFile);
     const sessions = [];
     for (const id of new Set([...records.keys(), ...found.keys()])) {
       const record = records.get(id);
@@ -185,6 +236,7 @@ function createReader({ dir = STATUS_DIR, projectsDir = PROJECTS_DIR, hiddenFile
       if (updatedAt <= (hidden[id] ?? 0)) continue;
 
       const cwd = record?.cwd ?? info.cwd ?? '';
+      const rawSize = transcript ? transcript.stat.size : (transcripts.get(record?.transcript)?.size ?? fileSize(record?.transcript));
       sessions.push({
         id,
         kind: 'claude',
@@ -199,7 +251,7 @@ function createReader({ dir = STATUS_DIR, projectsDir = PROJECTS_DIR, hiddenFile
         pid: Number.isInteger(record?.pid) && record.pid > 1 ? record.pid : 0,
         pidStart: record?.pidStart || '',
         // Rounded to 100 kB so a chat growing as it works doesn't redraw the list every poll.
-        size: Math.round((transcript ? transcript.stat.size : fileSize(record?.transcript)) / 1e5) * 1e5,
+        size: Math.round(rawSize / 1e5) * 1e5,
       });
     }
     return sessions.sort(compareSessions);
@@ -268,6 +320,7 @@ function readHidden(file = HIDDEN_FILE) {
 function hideSession(id, file = HIDDEN_FILE, now = Date.now()) {
   const hidden = Object.fromEntries(Object.entries(readHidden(file)).filter(([, at]) => now - at < RECENT_MS));
   hidden[id] = now;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   writeAtomic(file, JSON.stringify(hidden));
 }
 
@@ -290,6 +343,7 @@ function unhideAll(file = HIDDEN_FILE) {
 
 // Asks whichever window has the chat's folder open to switch to it; focusing that window alone leaves its last chat showing.
 function requestOpen(session, file = OPEN_FILE, now = Date.now()) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   writeAtomic(file, JSON.stringify({ id: session.id, kind: session.kind, cwd: session.cwd, at: now }));
 }
 
@@ -328,7 +382,7 @@ function realPath(folder) {
   return realPaths.get(folder);
 }
 
-const within = (cwd, folder) => cwd === folder || cwd.startsWith(folder + path.sep);
+const within = (cwd, folder) => cwd === folder || cwd.startsWith(folder.endsWith(path.sep) ? folder : folder + path.sep);
 
 function folderFor(cwd, folders) {
   if (!cwd) return undefined;
@@ -386,4 +440,4 @@ function ago(timestamp, now = Date.now()) {
   return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
 }
 
-module.exports = { STATUS_DIR, RECENT_MS, writeAtomic, readTail, isAlive, sweepLeftovers, createReader, createOrder, readHidden, compareSessions, parseTranscriptTail, sizeLabel, summarize, isUnseen, markSeen, hideSession, endSession, unhideAll, requestOpen, claimOpenRequest, folderFor, repoRoot, repoName, groupByRepo, ago };
+module.exports = { STATUS_DIR, RECENT_MS, writeAtomic, readTail, isAlive, sweepLeftovers, createReader, createOrder, readHidden, compareSessions, parseTranscriptTail, sizeLabel, summarize, isUnseen, markSeen, hideSession, endSession, unhideAll, requestOpen, claimOpenRequest, realPath, folderFor, repoRoot, repoName, groupByRepo, ago };

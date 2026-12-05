@@ -2,6 +2,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
+const { realPath } = require('../sessions/sessions');
+const { startNow } = require('../sessions/process');
 
 const CONFIG = path.join('.vscode', 'ai-status.json');
 const SCRIPTS = ['dev', 'start', 'serve'];
@@ -42,15 +44,26 @@ function parseLsof(text) {
 }
 
 function portsOf(names) {
-  return names.map((name) => Number(name.slice(name.lastIndexOf(':') + 1))).filter(Number.isInteger);
+  const ports = [];
+  for (const name of names) {
+    const colon = name.lastIndexOf(':');
+    if (colon < 0) continue;
+    const port = Number(name.slice(colon + 1));
+    if (Number.isInteger(port) && port > 0) ports.push(port);
+  }
+  return ports;
 }
 
+const within = (file, folder) => Boolean(file) && Boolean(folder) && (file === folder || file.startsWith(folder.endsWith(path.sep) ? folder : folder + path.sep));
+
 function inside(file, folder) {
-  return Boolean(file) && (file === folder || file.startsWith(folder + path.sep));
+  return within(file, folder) || within(realPath(file), realPath(folder));
 }
 
 function mentions(command, folder) {
-  return new RegExp(`${folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[/\\s"']|$)`).test(command);
+  const matches = (dir) => Boolean(dir) && new RegExp(`${dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[/\\s"']|$)`).test(command);
+  const real = realPath(folder);
+  return matches(folder) || (real !== folder && matches(real));
 }
 
 // A short name for a server's command: the npm package or script it runs, then its first word.
@@ -90,7 +103,11 @@ function findServers({ processes, listening, cwds, roots, exclude = [] }) {
   const groups = new Map();
   for (const pid of matched.keys()) {
     let top = pid;
-    for (let up = processes.get(pid).ppid; up > 1 && processes.has(up); up = processes.get(up).ppid) if (matched.has(up)) top = up;
+    const visited = new Set([pid]);
+    for (let up = processes.get(pid).ppid; up > 1 && processes.has(up) && !visited.has(up); up = processes.get(up).ppid) {
+      visited.add(up);
+      if (matched.has(up)) top = up;
+    }
     if (!groups.has(top)) groups.set(top, { pid: top, ...matched.get(top), command: processes.get(top).command, name: label(processes.get(top).command), ports: [] });
     groups.get(top).ports.push(...(listening.get(pid) ?? []));
   }
@@ -206,8 +223,8 @@ function portOf(url) {
 // the one whose address the server listens on, else the first.
 function ownerOf(server, definitions) {
   const owners = definitions.filter((other) => inside(server.cwd, other.cwd));
-  const longest = Math.max(...owners.map((other) => other.cwd.length));
-  const nearest = owners.filter((other) => other.cwd.length === longest);
+  const longest = Math.max(...owners.map((other) => realPath(other.cwd).length));
+  const nearest = owners.filter((other) => realPath(other.cwd).length === longest);
   return nearest.find((other) => other.url && (server.ports ?? []).includes(portOf(other.url))) ?? nearest[0];
 }
 
@@ -235,23 +252,35 @@ function urlFor(definition, servers) {
 }
 
 async function scan(roots, exclude = []) {
+  if (!roots.length) return { processes: new Map(), servers: [] };
   const [ps, tcp] = await Promise.all([run('ps', ['-axww', '-o', 'pid=,ppid=,command=']), run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'])]);
   const processes = parseProcesses(ps);
   const listening = new Map([...parseLsof(tcp)].map(([pid, names]) => [pid, portsOf(names)]));
-  const candidates = new Set(listening.keys());
-  for (const proc of processes.values()) if (SERVER_ARGS.test(proc.command)) candidates.add(proc.pid);
+  const excluded = new Set([...exclude, ...ancestors(process.pid, processes)]);
+  const candidates = new Set();
+  const consider = (pid) => {
+    const proc = processes.get(pid);
+    if (!proc || excluded.has(pid) || NEVER.test(proc.command)) return;
+    if (GODOT.test(proc.command) && !SERVER_ARGS.test(proc.command)) return;
+    candidates.add(pid);
+  };
+  for (const pid of listening.keys()) consider(pid);
+  for (const proc of processes.values()) if (SERVER_ARGS.test(proc.command)) consider(proc.pid);
   const cwdText = candidates.size ? await run('lsof', ['-a', '-d', 'cwd', '-F', 'pn', '-p', [...candidates].join(',')]) : '';
   const cwds = new Map([...parseLsof(cwdText)].map(([pid, names]) => [pid, names[0]]));
-  const self = ancestors(process.pid, processes);
-  return { processes, servers: findServers({ processes, listening, cwds, roots, exclude: [...exclude, ...self] }) };
+  return { processes, servers: findServers({ processes, listening, cwds, roots, exclude: [...excluded] }) };
 }
 
 // SIGTERM to each server and its children, then SIGKILL to whatever is still running a moment later.
 function stop(servers, processes, graceMs = 2500) {
   const pids = [...new Set(servers.flatMap((server) => [server.pid, ...descendants(server.pid, processes)]))];
+  const starts = new Map(pids.map((pid) => [pid, startNow(pid)]));
   const signal = (pid, name) => { try { process.kill(pid, name); return true; } catch { return false; } };
   const signalled = pids.filter((pid) => signal(pid, 'SIGTERM'));
-  setTimeout(() => signalled.forEach((pid) => signal(pid, 'SIGKILL')), graceMs).unref?.();
+  setTimeout(() => signalled.forEach((pid) => {
+    const expected = starts.get(pid);
+    if (!expected || startNow(pid) === expected) signal(pid, 'SIGKILL');
+  }), graceMs).unref?.();
   return signalled;
 }
 

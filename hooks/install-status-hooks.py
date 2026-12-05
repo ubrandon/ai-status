@@ -61,11 +61,21 @@ def install(settings, script):
     if before is not None:
         backup = settings.with_name(f'{settings.name}.ai-status-{time.time_ns()}.bak')
         shutil.copy2(settings, backup)
-    with tempfile.NamedTemporaryFile(mode='w', dir=settings.parent, prefix='.ai-status-', delete=False) as output:
-        json.dump(data, output, indent=2)
-        output.write('\n')
-    os.chmod(output.name, settings.stat().st_mode & 0o777 if before is not None else 0o644)
-    os.replace(output.name, settings)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=settings.parent, prefix='.ai-status-', delete=False) as output:
+            tmp_name = output.name
+            json.dump(data, output, indent=2)
+            output.write('\n')
+        os.chmod(tmp_name, settings.stat().st_mode & 0o777 if before is not None else 0o644)
+        os.replace(tmp_name, settings)
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
     return added
 
 

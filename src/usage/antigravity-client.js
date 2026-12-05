@@ -42,14 +42,14 @@ function freePort() {
 
 function windowDurationMins(bucket) {
   const hint = String(bucket?.window || bucket?.bucketId || '').toLowerCase();
-  if (/\bweekly\b|weekly$/.test(hint)) return 10080;
-  if (/\bdaily\b|daily$/.test(hint)) return 1440;
-  const hours = /(\d+)\s*h\b|(\d+)h$/.exec(hint);
-  if (hours) return Number(hours[1] || hours[2]) * 60;
-  const days = /(\d+)\s*d\b|(\d+)d$/.exec(hint);
-  if (days) return Number(days[1] || days[2]) * 1440;
-  const mins = /(\d+)\s*m\b|(\d+)m$/.exec(hint);
-  if (mins) return Number(mins[1] || mins[2]);
+  if (/(?:^|[^a-z0-9])weekly(?:$|[^a-z0-9])/.test(hint)) return 10080;
+  if (/(?:^|[^a-z0-9])daily(?:$|[^a-z0-9])/.test(hint)) return 1440;
+  const hours = /(?:^|[^a-z0-9])(\d+)\s*h(?:$|[^a-z0-9])/.exec(hint);
+  if (hours) return Number(hours[1]) * 60;
+  const days = /(?:^|[^a-z0-9])(\d+)\s*d(?:$|[^a-z0-9])/.exec(hint);
+  if (days) return Number(days[1]) * 1440;
+  const mins = /(?:^|[^a-z0-9])(\d+)\s*m(?:$|[^a-z0-9])/.exec(hint);
+  if (mins) return Number(mins[1]);
   return undefined;
 }
 
@@ -122,15 +122,17 @@ function readAntigravityUsage(binary, { timeoutMs = 25000, signal, spawnProcess 
     let timer;
     let pollTimer;
     let killTimer;
+    const rpcAbort = new AbortController();
     const finish = (error, value) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       clearTimeout(pollTimer);
       signal?.removeEventListener('abort', abort);
+      rpcAbort.abort();
       if (child) {
         if (child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGTERM');
+          try { child.kill('SIGTERM'); } catch { /* exited */ }
           killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } }, 2000);
           killTimer.unref();
         }
@@ -180,6 +182,7 @@ function readAntigravityUsage(binary, { timeoutMs = 25000, signal, spawnProcess 
             'x-codeium-csrf-token': token,
           },
           body: '{}',
+          signal: rpcAbort.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();

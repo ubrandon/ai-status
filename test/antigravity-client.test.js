@@ -176,3 +176,26 @@ test('cancellation and timeouts stop the spawned Antigravity child', async () =>
   );
   assert.deepEqual(child2.killed, ['SIGTERM']);
 });
+
+test('windowDurationMins parses underscore-delimited IDs and fetch receives an abortable signal', async () => {
+  assert.equal(windowDurationMins({ bucketId: 'gemini_5h_window' }), 300);
+  assert.equal(windowDurationMins({ bucketId: 'quota_weekly_cap' }), 10080);
+  assert.equal(windowDurationMins({ bucketId: 'limit_24h_cap' }), 1440);
+  assert.equal(windowDurationMins({ bucketId: 'daily_reset' }), 1440);
+
+  const child = fakeChild();
+  let seenSignal;
+  await assert.rejects(
+    () => readAntigravityUsage('/fake/agy', {
+      timeoutMs: 200,
+      findPort: async () => 54325,
+      spawnProcess: () => child,
+      fetchImpl: async (_url, init) => {
+        seenSignal = init.signal;
+        return new Promise(() => {});
+      },
+    }),
+    /did not return usage in time/,
+  );
+  assert.equal(seenSignal?.aborted, true);
+});

@@ -4,7 +4,12 @@ const path = require('node:path');
 const os = require('node:os');
 
 async function executable(file) {
-  try { await fs.access(file, process.platform === 'win32' ? 0 : 1); return file; } catch { return null; }
+  try {
+    const stat = await fs.stat(file);
+    if (!stat.isFile()) return null;
+    await fs.access(file, process.platform === 'win32' ? 0 : 1);
+    return file;
+  } catch { return null; }
 }
 
 // Folders VS Code installs extensions into: this extension's own parent first, so a custom extensions folder counts.

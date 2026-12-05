@@ -91,10 +91,10 @@ function readClaudeUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spa
       signal?.removeEventListener('abort', abort);
       lines?.close();
       if (child) {
-        child.stdin.end();
+        try { child.stdin.end(); } catch { /* already closed */ }
         if (child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGTERM');
-          killTimer = setTimeout(() => child.kill('SIGKILL'), 2000);
+          try { child.kill('SIGTERM'); } catch { /* exited */ }
+          killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } }, 2000);
           killTimer.unref();
         }
       }

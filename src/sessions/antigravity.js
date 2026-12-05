@@ -10,6 +10,7 @@ const { readerPid } = require('../usage/shared');
 const ANTIGRAVITY_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const SEEN_FILE = path.join(os.homedir(), '.claude', 'session-status-antigravity-seen.json');
 const PROCESS_CHECK_MS = 10 * 1000;
+const SIZE_CHECK_MS = 10 * 1000;
 const ALWAYS_SHOWN = new Set(['working', 'waiting']);
 const WORKING_STATUSES = new Set([
   'CASCADE_RUN_STATUS_RUNNING',
@@ -67,7 +68,7 @@ function hasWaitingSteps(rawSummary) {
       tag |= (byte & 0x7f) << shift;
       if (!(byte & 0x80)) break;
       shift += 7;
-      if (shift > 35) return false;
+      if (shift > 28) return false;
     }
     const field = tag >>> 3;
     const wire = tag & 7;
@@ -83,7 +84,7 @@ function hasWaitingSteps(rawSummary) {
         len |= (byte & 0x7f) << lenShift;
         if (!(byte & 0x80)) break;
         lenShift += 7;
-        if (lenShift > 35) return false;
+        if (lenShift > 28) return false;
       }
       if (len < 0 || i + len > buf.length) return false;
       if (field === 8 && len > 0) return true;
@@ -100,7 +101,7 @@ function hasWaitingSteps(rawSummary) {
 function readSummariesSqlite(dbFile) {
   if (!fs.existsSync(dbFile)) return [];
   if (DatabaseSync) {
-    const db = new DatabaseSync(dbFile, { readOnly: true });
+    const db = new DatabaseSync(dbFile, { readOnly: true, timeout: 1000 });
     try { return db.prepare(SUMMARY_QUERY).all(); }
     finally { db.close(); }
   }
@@ -140,10 +141,13 @@ function dbSignature(dbFile) {
 function createAntigravityWatch({ interval = PROCESS_CHECK_MS, reader = () => readerPid('antigravity') } = {}) {
   let running = true;
   let checkedAt = 0;
+  let pending = false;
   return function antigravityRunning() {
-    if (Date.now() - checkedAt >= interval) {
+    if (!pending && Date.now() - checkedAt >= interval) {
+      pending = true;
       checkedAt = Date.now();
       execFile('pgrep', ['-f', 'agy.* --hub'], (error, stdout) => {
+        pending = false;
         const skip = reader();
         running = !error && String(stdout).split('\n').some((line) => Number(line) > 0 && Number(line) !== skip);
       });
@@ -161,24 +165,9 @@ function createAntigravityReader({
   now = Date.now,
 } = {}) {
   const dbFile = path.join(dir, 'conversation_summaries.db');
-  let cache = { signature: '', rows: [] };
+  let cache = { signature: '', summaries: [] };
 
-  function loadRows() {
-    const signature = dbSignature(dbFile);
-    if (signature && signature === cache.signature) return cache.rows;
-    try {
-      const rows = readRows(dbFile);
-      cache = { signature, rows };
-      return rows;
-    } catch { return cache.rows; }
-  }
-
-  return function readAntigravitySessions() {
-    const since = now() - RECENT_MS;
-    const hidden = readHidden(hiddenFile);
-    const seen = readSeen(seenFile);
-    const live = running();
-    const rows = loadRows();
+  function buildSummaries(rows, currentTime) {
     const entries = rows
       .filter((row) => row && typeof row.conversation_id === 'string' && row.conversation_id)
       .map((row) => {
@@ -231,41 +220,80 @@ function createAntigravityReader({
       return result;
     }
 
-    const sessions = [];
+    const summaries = [];
     for (const entry of entries) {
       if (entry.parentId || entry.nested) continue;
       const agents = descendants(entry.id);
       const updatedAt = Math.max(entry.lastActivity, agents.lastActivity);
-      const state = !live
-        ? 'closed'
-        : (entry.waiting || agents.waiting)
-          ? 'waiting'
-          : (entry.working || agents.active > 0)
-            ? 'working'
-            : entry.killed
-              ? 'idle'
-              : entry.stepCount > 0 && entry.status === 'CASCADE_RUN_STATUS_IDLE'
-                ? 'done'
-                : 'idle';
-      if (!ALWAYS_SHOWN.has(state) && updatedAt < since) continue;
-      // An ended chat stays off the list until its next prompt: one at work writes on, which alone would bring it back.
-      if ((entry.userInputAt || updatedAt) <= (hidden[entry.id] ?? 0)) continue;
-      const title = entry.title || (ALWAYS_SHOWN.has(state) ? 'New session' : '');
-      if (!title) continue;
-
-      sessions.push({
+      const baseState = (entry.waiting || agents.waiting)
+        ? 'waiting'
+        : (entry.working || agents.active > 0)
+          ? 'working'
+          : entry.killed
+            ? 'idle'
+            : entry.stepCount > 0 && entry.status === 'CASCADE_RUN_STATUS_IDLE'
+              ? 'done'
+              : 'idle';
+      summaries.push({
         id: entry.id,
-        kind: 'antigravity',
-        state,
-        activeAgents: live ? agents.active : 0,
-        completedAt: state === 'done' ? Math.max(entry.modifiedAt, agents.finishedAt) : undefined,
+        baseState,
+        activeAgents: agents.active,
+        completedAt: baseState === 'done' ? Math.max(entry.modifiedAt, agents.finishedAt) : undefined,
         cwd: entry.cwd,
         repo: repoName(entry.cwd),
-        title,
+        title: entry.title,
         updatedAt,
-        seenAt: seen[entry.id] || 0,
-        pid: 0,
+        userInputAt: entry.userInputAt,
         size: conversationSize(dir, entry.id),
+        sizeCheckedAt: currentTime,
+      });
+    }
+    return summaries;
+  }
+
+  function loadSummaries(currentTime) {
+    const signature = dbSignature(dbFile);
+    if (signature && signature === cache.signature) return cache.summaries;
+    try {
+      const summaries = buildSummaries(readRows(dbFile), currentTime);
+      cache = { signature, summaries };
+      return summaries;
+    } catch { return cache.summaries; }
+  }
+
+  return function readAntigravitySessions(options = {}) {
+    const currentTime = now();
+    const since = currentTime - RECENT_MS;
+    const hidden = options.hidden ?? readHidden(hiddenFile);
+    const seen = readSeen(seenFile);
+    const live = running();
+    const summaries = loadSummaries(currentTime);
+    const sessions = [];
+    for (const summary of summaries) {
+      const state = !live ? 'closed' : summary.baseState;
+      if (!ALWAYS_SHOWN.has(state) && summary.updatedAt < since) continue;
+      // An ended chat stays off the list until its next prompt: one at work writes on, which alone would bring it back.
+      if ((summary.userInputAt || summary.updatedAt) <= (hidden[summary.id] ?? 0)) continue;
+      const title = summary.title || (ALWAYS_SHOWN.has(state) ? 'New session' : '');
+      if (!title) continue;
+      if (live && ALWAYS_SHOWN.has(state) && (currentTime - summary.sizeCheckedAt >= SIZE_CHECK_MS || currentTime < summary.sizeCheckedAt)) {
+        summary.size = conversationSize(dir, summary.id);
+        summary.sizeCheckedAt = currentTime;
+      }
+
+      sessions.push({
+        id: summary.id,
+        kind: 'antigravity',
+        state,
+        activeAgents: live ? summary.activeAgents : 0,
+        completedAt: state === 'done' ? summary.completedAt : undefined,
+        cwd: summary.cwd,
+        repo: summary.repo,
+        title,
+        updatedAt: summary.updatedAt,
+        seenAt: seen[summary.id] || 0,
+        pid: 0,
+        size: summary.size,
       });
     }
     return sessions;
@@ -276,11 +304,16 @@ function readSeen(file = SEEN_FILE) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return {}; }
 }
 
-function markAntigravitySeen(id, file = SEEN_FILE, now = Date.now()) {
+function markManyAntigravitySeen(ids, file = SEEN_FILE, now = Date.now()) {
+  if (!ids.length) return;
   const seen = Object.fromEntries(Object.entries(readSeen(file)).filter(([, at]) => now - at < RECENT_MS));
-  seen[id] = now;
+  for (const id of ids) seen[id] = now;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   writeAtomic(file, JSON.stringify(seen));
+}
+
+function markAntigravitySeen(id, file = SEEN_FILE, now = Date.now()) {
+  markManyAntigravitySeen([id], file, now);
 }
 
 module.exports = {
@@ -291,4 +324,5 @@ module.exports = {
   parseWorkspaceCwd,
   parseTimestamp,
   markAntigravitySeen,
+  markManyAntigravitySeen,
 };

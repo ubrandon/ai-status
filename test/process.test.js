@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { parseStarts, createProcessStarts, startNow, normalize } = require('../src/sessions/process');
+const { parseStarts, createProcessStarts, createProcessTable, startNow, normalize } = require('../src/sessions/process');
 const { isAlive, createReader, endSession, sweepLeftovers } = require('../src/sessions/sessions');
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ai-status-process-'));
@@ -97,4 +97,22 @@ test('a record with no process to check ages out after a day instead of running 
   assert.equal(isAlive(0, { at: 1000 }, undefined, 1_000_000 + day - 1000), true);
   assert.equal(isAlive(1, { at: 1000 }, undefined, 1_000_000 + day + 1000), false);
   assert.equal(isAlive(undefined, undefined), true);
+});
+
+test('createProcessTable parses start times and commands from one snapshot and deduplicates concurrent polls', () => {
+  let calls = 0;
+  let clock = 10_000;
+  let pendingDone;
+  const table = createProcessTable({
+    interval: 5000,
+    list: (done) => { calls++; pendingDone = done; },
+    now: () => clock,
+  });
+  assert.equal(table.snapshot(), undefined);
+  assert.equal(table.startOf(100, 5000), undefined);
+  assert.equal(calls, 1, 'second call while pending does not start another ps');
+  pendingDone('  100 Mon Oct 12 19:30:00 2026 /x/bin/codex app-server\n');
+  assert.equal(table.snapshot().get(100).command, '/x/bin/codex app-server');
+  assert.deepEqual(table.startOf(100, 5000), { start: 'Mon Oct 12 19:30:00 2026' });
+  assert.equal(table.startOf(100, 10_000), undefined);
 });

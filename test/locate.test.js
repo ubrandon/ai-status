@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { fromExtensions } = require('../src/usage/locate');
+const { executable, fromExtensions } = require('../src/usage/locate');
 
 async function tree(files) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-status-'));
@@ -38,4 +38,10 @@ test('skips a newer extension that lacks the executable', async () => {
 
 test('returns null when no extension is installed', async () => {
   assert.equal(await fromExtensions('anthropic.claude-code', claude, [path.join(os.tmpdir(), 'ai-status-missing')], 'darwin-arm64'), null);
+});
+
+test('executable rejects directories even when executable bit is set', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-status-exec-'));
+  await fs.chmod(dir, 0o755);
+  assert.equal(await executable(dir), null);
 });

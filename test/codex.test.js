@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createCodexReader, parseRollout, markCodexSeen } = require('../src/sessions/codex');
+const { createCodexReader, parseRollout, readLine, markCodexSeen, markManyCodexSeen } = require('../src/sessions/codex');
 const { summarize, hideSession } = require('../src/sessions/sessions');
 
 const line = (entry) => JSON.stringify(entry);
@@ -216,4 +216,48 @@ test('an ended chat at work stays off the list until its next prompt', () => {
   assert.deepEqual(read(), []);
   fs.appendFileSync(file, event('user_message', '2026-10-12T19:08:00Z', { message: 'more' }) + '\n');
   assert.equal(read().length, 1);
+});
+
+test('long turns without trailing newline, quoted markers in output, hidden completion staying hidden, and batch seen', () => {
+  const dir = codexHome();
+  // Quoted marker in tool output after real task_started, plus missing trailing newline at EOF.
+  const quoted = line({ timestamp: '2026-10-12T19:01:00Z', type: 'response_item', payload: { type: 'message', text: '"type":"event_msg","payload":{"type":"task_complete"' + 'x'.repeat(300_000) } });
+  const file = path.join(dir, 'sessions', '2026', '10', '12', 'rollout-quoted.jsonl');
+  fs.writeFileSync(file, [
+    meta('q'),
+    event('user_message', '2026-10-12T19:00:00Z', { message: 'start' }),
+    event('task_started', '2026-10-12T19:00:01Z'),
+    quoted,
+  ].join('\n'));
+  const read = reader(dir);
+  assert.equal(read()[0].state, 'working');
+
+  // Hide after reload while turn start was outside the tail; completing it must keep it hidden.
+  hideSession('q', path.join(dir, 'hidden.json'), Date.parse('2026-10-12T19:02:00Z'));
+  fs.appendFileSync(file, '\n' + event('task_complete', '2026-10-12T19:03:00Z'));
+  assert.deepEqual(read(), []);
+
+  // readLine near EOF without trailing newline must not pad with NUL bytes.
+  const noNewline = path.join(dir, 'sessions', '2026', '10', '12', 'rollout-eof.jsonl');
+  const lastEvent = event('task_started', '2026-10-12T19:05:00Z');
+  fs.writeFileSync(noNewline, [meta('e'), lastEvent].join('\n'));
+  const pos = fs.statSync(noNewline).size - Math.floor(lastEvent.length / 2);
+  assert.equal(parseRollout(readLine(noNewline, pos)).turn, 'working');
+
+  const seenFile = path.join(dir, 'nested', 'seen.json');
+  markCodexSeen('a', seenFile, 1000);
+  markManyCodexSeen(['b', 'c'], seenFile, 2000);
+  assert.deepEqual(JSON.parse(fs.readFileSync(seenFile, 'utf8')), { a: 1000, b: 2000, c: 2000 });
+});
+
+test('writeIcons leaves unchanged SVGs untouched on subsequent calls', () => {
+  const { writeIcons } = require('../src/sessions/icons');
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'chat-icons-mtime-')), 'icons');
+  const files = writeIcons(dir);
+  const sample = files['claude-done'].dark;
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(sample, past, past);
+  const before = fs.statSync(sample).mtimeMs;
+  writeIcons(dir);
+  assert.equal(fs.statSync(sample).mtimeMs, before);
 });

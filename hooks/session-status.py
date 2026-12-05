@@ -11,7 +11,7 @@ import sys
 import time
 
 TERMINAL = {'completed', 'done', 'failed', 'killed', 'cancelled', 'canceled', 'stopped'}
-SHELL = re.compile(r'-?(?:ba|z|da|k)?sh')
+SHELL = re.compile(r'-?(?:ba|z|da|k|fi|tc|c)?sh')
 # The chat's process changes only when a chat starts or resumes; a prompt re-checks it cheaply.
 FIND_PROCESS_ON = ('SessionStart', 'UserPromptSubmit')
 # Recorded when the chat's process can't be named, so every later tool call doesn't look again.
