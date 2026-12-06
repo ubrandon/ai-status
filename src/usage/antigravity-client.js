@@ -1,13 +1,11 @@
 'use strict';
 const { spawn } = require('node:child_process');
-const crypto = require('node:crypto');
-const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { executable } = require('./locate');
 
-const SERVICE_PATH = '/exa.language_server_pb.LanguageServerService';
-const READY_POLL_MS = 150;
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+const AUTH_ERROR_PATTERN = /not logged in|sign in|unauthenticated|authenticate/i;
 
 async function discoverAntigravity(configured = '', { homedir = os.homedir(), pathEnv = process.env.PATH || '' } = {}) {
   if (configured) {
@@ -28,20 +26,8 @@ async function discoverAntigravity(configured = '', { homedir = os.homedir(), pa
   throw new Error('Antigravity CLI (agy) was not found. Set Antigravity Usage: Executable Path to the official agy executable.');
 }
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      server.close((error) => (error ? reject(error) : resolve(port)));
-    });
-    server.on('error', reject);
-  });
-}
-
 function windowDurationMins(bucket) {
-  const hint = String(bucket?.window || bucket?.bucketId || '').toLowerCase();
+  const hint = String(bucket?.window || bucket?.bucketId || bucket?.id || '').toLowerCase();
   if (/(?:^|[^a-z0-9])weekly(?:$|[^a-z0-9])/.test(hint)) return 10080;
   if (/(?:^|[^a-z0-9])daily(?:$|[^a-z0-9])/.test(hint)) return 1440;
   const hours = /(?:^|[^a-z0-9])(\d+)\s*h(?:$|[^a-z0-9])/.exec(hint);
@@ -54,9 +40,11 @@ function windowDurationMins(bucket) {
 }
 
 function toWindow(bucket) {
-  if (!bucket || !Number.isFinite(bucket.remainingFraction)) return null;
-  const remaining = Math.max(0, Math.min(1, bucket.remainingFraction));
-  const reset = typeof bucket.resetTime === 'string' ? Date.parse(bucket.resetTime) : NaN;
+  const remainingRaw = bucket?.remainingFraction ?? bucket?.remaining_fraction;
+  if (!bucket || !Number.isFinite(remainingRaw)) return null;
+  const remaining = Math.max(0, Math.min(1, remainingRaw));
+  const resetRaw = bucket?.resetTime ?? bucket?.reset_time;
+  const reset = typeof resetRaw === 'string' ? Date.parse(resetRaw) : NaN;
   return {
     usedPercent: Math.round((1 - remaining) * 1e6) / 1e4,
     windowDurationMins: windowDurationMins(bucket),
@@ -72,7 +60,7 @@ function groupToLimit(group, limitId) {
   if (!parsed.length) return null;
   const limit = {
     limitId,
-    limitName: group.displayName || limitId,
+    limitName: group.displayName || group.name || limitId,
     primary: parsed[0],
   };
   if (parsed[1]) limit.secondary = parsed[1];
@@ -80,14 +68,14 @@ function groupToLimit(group, limitId) {
 }
 
 function isMainGeminiGroup(group) {
-  const name = String(group?.displayName || '');
+  const name = String(group?.displayName || group?.name || '');
   if (/^gemini\s+models$/i.test(name)) return true;
   if (/\bargon\b/i.test(name)) return false;
   return /\bgemini\b/i.test(name);
 }
 
 function normalizeAntigravityUsage(quotaResponse, userStatusResponse = {}, now = Date.now()) {
-  const groups = quotaResponse?.response?.groups ?? quotaResponse?.groups;
+  const groups = quotaResponse?.command?.data?.groups ?? quotaResponse?.response?.groups ?? quotaResponse?.groups;
   if (!Array.isArray(groups) || !groups.length) {
     throw new Error('Antigravity returned no usage data.');
   }
@@ -115,106 +103,105 @@ function normalizeAntigravityUsage(quotaResponse, userStatusResponse = {}, now =
   };
 }
 
-function readAntigravityUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn, fetchImpl = fetch, findPort = freePort, onSpawn } = {}) {
+function parseUsageJson(stdout) {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const lines = trimmed.split('\n').map((line) => line.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!lines[i].startsWith('{')) continue;
+      try { return JSON.parse(lines[i]); } catch { /* keep looking */ }
+    }
+    return null;
+  }
+}
+
+function readAntigravityUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn, onSpawn } = {}) {
   return new Promise((resolve, reject) => {
     let done = false;
     let child;
     let timer;
-    let pollTimer;
     let killTimer;
-    const rpcAbort = new AbortController();
+    let stdout = '';
+    let stderr = '';
+    let totalBytes = 0;
+
     const finish = (error, value) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      clearTimeout(pollTimer);
       signal?.removeEventListener('abort', abort);
-      rpcAbort.abort();
-      if (child) {
-        if (child.exitCode === null && child.signalCode === null) {
-          try { child.kill('SIGTERM'); } catch { /* exited */ }
-          killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } }, 2000);
-          killTimer.unref();
-        }
+      if (child && child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGTERM'); } catch { /* exited */ }
+        killTimer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* exited */ } }, 2000);
+        killTimer.unref();
       }
       error ? reject(error) : resolve(value);
     };
+
     const abort = () => finish(new Error('Antigravity usage refresh cancelled.'));
     if (signal?.aborted) return abort();
     signal?.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => finish(new Error('Antigravity did not return usage in time. Try refreshing.')), timeoutMs);
 
-    (async () => {
-      let port;
-      try { port = await findPort(); }
-      catch { return finish(new Error('Unable to allocate a local port for Antigravity usage.')); }
+    try {
+      child = spawnProcess(binary, ['usage', '--json'], {
+        cwd: os.homedir(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+      });
+    } catch {
+      return finish(new Error('Unable to launch Antigravity. Check the executable path.'));
+    }
+
+    if (child.pid) onSpawn?.(child.pid);
+
+    const appendChunk = (target, chunk) => {
+      if (totalBytes >= MAX_OUTPUT_BYTES) return target;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      const remaining = MAX_OUTPUT_BYTES - totalBytes;
+      const slice = buf.length > remaining ? buf.subarray(0, remaining) : buf;
+      totalBytes += slice.length;
+      return target + slice.toString('utf8');
+    };
+
+    child.stdout?.on('data', (chunk) => { stdout = appendChunk(stdout, chunk); });
+    child.stderr?.on('data', (chunk) => { stderr = appendChunk(stderr, chunk); });
+
+    child.once('error', () => finish(new Error('Unable to launch Antigravity. Check the executable path.')));
+    child.once('close', (code) => {
+      clearTimeout(killTimer);
       if (done) return;
-
-      const token = crypto.randomUUID();
-      try {
-        child = spawnProcess(binary, ['--hub', `--hub-port=${port}`, '--app_data_dir=antigravity'], {
-          cwd: os.homedir(),
-          stdio: ['ignore', 'ignore', 'ignore'],
-          windowsHide: true,
-          shell: false,
-          // Use the same signed-in host mode as the official VS Code extension.
-          env: {
-            ...process.env,
-            AGY_ENABLE_HUB: '1',
-            AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP: '1',
-            ANTIGRAVITY_VSCODE_HOST: '1',
-            ANTIGRAVITY_SERVER_CSRF_TOKEN: token,
-          },
-        });
-      } catch {
-        return finish(new Error('Unable to launch Antigravity. Check the executable path.'));
+      const combined = `${stdout}\n${stderr}`;
+      if (AUTH_ERROR_PATTERN.test(combined)) {
+        return finish(new Error('Sign in to Antigravity in VS Code or run agy, then refresh.'));
       }
-      if (child.pid) onSpawn?.(child.pid);
-      child.once('error', () => finish(new Error('Unable to launch Antigravity. Check the executable path.')));
-      child.once('close', () => { clearTimeout(killTimer); finish(new Error('Antigravity closed before returning account usage.')); });
-
-      const rpc = async (method) => {
-        const res = await fetchImpl(`http://127.0.0.1:${port}${SERVICE_PATH}/${method}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Connect-Protocol-Version': '1',
-            'x-codeium-csrf-token': token,
-          },
-          body: '{}',
-          signal: rpcAbort.signal,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      };
-
-      const poll = async () => {
-        if (done) return;
-        let auth;
-        try { auth = await rpc('GetAuthStatus'); }
-        catch {
-          if (!done) pollTimer = setTimeout(poll, READY_POLL_MS);
-          return;
+      if (code !== 0) {
+        return finish(new Error('Antigravity could not read account usage. Check your sign-in and try again.'));
+      }
+      const parsed = parseUsageJson(stdout);
+      if (!parsed) {
+        return finish(new Error('Antigravity could not read account usage. Check your sign-in and try again.'));
+      }
+      if (parsed.status && parsed.status !== 'SUCCESS') {
+        const detail = `${parsed.error || ''} ${parsed.response || ''}`;
+        if (AUTH_ERROR_PATTERN.test(detail)) {
+          return finish(new Error('Sign in to Antigravity in VS Code or run agy, then refresh.'));
         }
-        if (done) return;
-        if (auth?.authResult?.hasValidAuth !== true) {
-          return finish(new Error('Sign in to Antigravity in VS Code, then refresh.'));
-        }
-        try {
-          const [quota, userStatus] = await Promise.all([
-            rpc('RetrieveUserQuotaSummary'),
-            rpc('GetUserStatus').catch(() => ({})),
-          ]);
-          finish(null, normalizeAntigravityUsage(quota, userStatus));
-        } catch (error) {
-          const message = /returned no|Sign in/.test(error?.message || '')
-            ? error.message
-            : 'Antigravity could not read account usage. Check your sign-in and try again.';
-          finish(new Error(message));
-        }
-      };
-      pollTimer = setTimeout(poll, READY_POLL_MS);
-    })();
+        return finish(new Error('Antigravity could not read account usage. Check your sign-in and try again.'));
+      }
+      try {
+        finish(null, normalizeAntigravityUsage(parsed));
+      } catch (error) {
+        const message = /returned no|Sign in/.test(error?.message || '')
+          ? error.message
+          : 'Antigravity could not read account usage. Check your sign-in and try again.';
+        finish(new Error(message));
+      }
+    });
   });
 }
 

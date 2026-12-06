@@ -5,13 +5,15 @@ const path = require('node:path');
 const { execFile, execFileSync } = require('node:child_process');
 const { fileURLToPath } = require('node:url');
 const { RECENT_MS, readHidden, repoName, writeAtomic } = require('./sessions');
+const { sharedProcessTable } = require('./process');
 const { readerPid } = require('../usage/shared');
 
 const ANTIGRAVITY_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const SEEN_FILE = path.join(os.homedir(), '.claude', 'session-status-antigravity-seen.json');
 const PROCESS_CHECK_MS = 10 * 1000;
-const SIZE_CHECK_MS = 10 * 1000;
+const LIVE_RECHECK_MS = 15 * 60 * 1000;
 const ALWAYS_SHOWN = new Set(['working', 'waiting']);
+const HUB_SERVER = /(^|\/)agy\s(.*\s)?--hub(\s|$)/;
 const WORKING_STATUSES = new Set([
   'CASCADE_RUN_STATUS_RUNNING',
   'CASCADE_RUN_STATUS_BUSY',
@@ -34,10 +36,11 @@ function firstLine(text) {
 }
 
 function parseTimestamp(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : 0;
   if (typeof value !== 'string' || !value) return 0;
   const iso = value.includes('T') ? value : value.replace(' ', 'T');
-  return Date.parse(iso) || 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
 function parseWorkspaceCwd(raw) {
@@ -117,21 +120,58 @@ function readSummariesSqlite(dbFile) {
   }));
 }
 
-function fileSize(file) {
-  try { return fs.statSync(file).size; } catch { return 0; }
+function fileStat(file) {
+  try { return fs.statSync(file); } catch { return null; }
 }
 
-function conversationSize(dir, id) {
-  const db = path.join(dir, 'conversations', `${id}.db`);
-  const bytes = fileSize(db) + fileSize(`${db}-wal`);
-  if (bytes > 0) return Math.round(bytes / 1e5) * 1e5;
-  const transcript = path.join(dir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
-  return Math.round(fileSize(transcript) / 1e5) * 1e5;
+function conversationStat(dir, id) {
+  const dbFile = path.join(dir, 'conversations', `${id}.db`);
+  const walFile = `${dbFile}-wal`;
+  const db = fileStat(dbFile);
+  const wal = fileStat(walFile);
+  if (db || wal) {
+    const bytes = (db?.size || 0) + (wal?.size || 0);
+    const mtimeMs = Math.max(db?.mtimeMs || 0, wal?.mtimeMs || 0);
+    const sigPart = (s) => (s ? `${s.ino}:${s.mtimeMs}:${s.size}` : '');
+    return {
+      dbFile,
+      exists: Boolean(db),
+      size: bytes > 0 ? Math.round(bytes / 1e5) * 1e5 : 0,
+      mtimeMs,
+      signature: `${sigPart(db)}|${sigPart(wal)}`,
+    };
+  }
+  const transcript = fileStat(path.join(dir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'));
+  return {
+    dbFile,
+    exists: false,
+    size: transcript ? Math.round(transcript.size / 1e5) * 1e5 : 0,
+    mtimeMs: transcript?.mtimeMs || 0,
+    signature: '',
+  };
+}
+
+function readConversationStepsSqlite(convDbFile) {
+  if (!fs.existsSync(convDbFile)) return undefined;
+  const query = 'SELECT COUNT(*) AS step_count, COALESCE(SUM(CASE WHEN status IN (1, 2) THEN 1 ELSE 0 END), 0) AS active_steps FROM steps';
+  try {
+    let row;
+    if (DatabaseSync) {
+      const db = new DatabaseSync(convDbFile, { readOnly: true, timeout: 250 });
+      try { row = db.prepare(query).get(); }
+      finally { db.close(); }
+    } else {
+      const stdout = execFileSync('/usr/bin/sqlite3', ['-json', '-cmd', '.timeout 250', convDbFile, `PRAGMA query_only=ON; ${query};`], { encoding: 'utf8', maxBuffer: 1024 * 1024 });
+      row = stdout.trim() ? JSON.parse(stdout)[0] : undefined;
+    }
+    if (!row) return undefined;
+    return { stepCount: Number(row.step_count) || 0, activeSteps: Number(row.active_steps) || 0 };
+  } catch { return undefined; }
 }
 
 function dbSignature(dbFile) {
   const part = (file) => {
-    try { const stat = fs.statSync(file); return `${stat.mtimeMs}:${stat.size}`; } catch { return ''; }
+    try { const stat = fs.statSync(file); return `${stat.ino}:${stat.mtimeMs}:${stat.size}`; } catch { return ''; }
   };
   return `${part(dbFile)}|${part(`${dbFile}-wal`)}`;
 }
@@ -148,11 +188,25 @@ function createAntigravityWatch({ interval = PROCESS_CHECK_MS, reader = () => re
       checkedAt = Date.now();
       execFile('pgrep', ['-f', 'agy.* --hub'], (error, stdout) => {
         pending = false;
-        const skip = reader();
-        running = !error && String(stdout).split('\n').some((line) => Number(line) > 0 && Number(line) !== skip);
+        if (!error || error.code === 1) {
+          const skip = reader();
+          running = !error && String(stdout).split('\n').some((line) => Number(line) > 0 && Number(line) !== skip);
+        }
       });
     }
     return running;
+  };
+}
+
+function createSharedAntigravityWatch(reader = () => readerPid('antigravity')) {
+  return function antigravityRunning() {
+    const table = sharedProcessTable.snapshot();
+    if (!table) return true;
+    const skip = reader();
+    for (const proc of table.values()) {
+      if (proc.pid !== skip && HUB_SERVER.test(proc.command)) return true;
+    }
+    return false;
   };
 }
 
@@ -160,14 +214,16 @@ function createAntigravityReader({
   dir = ANTIGRAVITY_DIR,
   hiddenFile,
   seenFile = SEEN_FILE,
-  running = createAntigravityWatch(),
+  running = createSharedAntigravityWatch(),
   readRows = readSummariesSqlite,
+  readConversation = readConversationStepsSqlite,
   now = Date.now,
 } = {}) {
   const dbFile = path.join(dir, 'conversation_summaries.db');
   let cache = { signature: '', summaries: [] };
+  const liveConvs = new Map();
 
-  function buildSummaries(rows, currentTime) {
+  function buildSummaries(rows) {
     const entries = rows
       .filter((row) => row && typeof row.conversation_id === 'string' && row.conversation_id)
       .map((row) => {
@@ -244,19 +300,24 @@ function createAntigravityReader({
         title: entry.title,
         updatedAt,
         userInputAt: entry.userInputAt,
-        size: conversationSize(dir, entry.id),
-        sizeCheckedAt: currentTime,
+        modifiedAt: entry.modifiedAt,
+        stepCount: entry.stepCount,
+        killed: entry.killed,
       });
     }
     return summaries;
   }
 
-  function loadSummaries(currentTime) {
+  function loadSummaries() {
     const signature = dbSignature(dbFile);
     if (signature && signature === cache.signature) return cache.summaries;
     try {
-      const summaries = buildSummaries(readRows(dbFile), currentTime);
+      const summaries = buildSummaries(readRows(dbFile));
       cache = { signature, summaries };
+      const ids = new Set(summaries.map((summary) => summary.id));
+      for (const id of liveConvs.keys()) {
+        if (!ids.has(id)) liveConvs.delete(id);
+      }
       return summaries;
     } catch { return cache.summaries; }
   }
@@ -267,33 +328,75 @@ function createAntigravityReader({
     const hidden = options.hidden ?? readHidden(hiddenFile);
     const seen = readSeen(seenFile);
     const live = running();
-    const summaries = loadSummaries(currentTime);
+    const summaries = loadSummaries();
     const sessions = [];
     for (const summary of summaries) {
-      const state = !live ? 'closed' : summary.baseState;
-      if (!ALWAYS_SHOWN.has(state) && summary.updatedAt < since) continue;
+      if (!ALWAYS_SHOWN.has(summary.baseState) && summary.updatedAt < since) continue;
+      const hiddenAt = hidden[summary.id] ?? 0;
       // An ended chat stays off the list until its next prompt: one at work writes on, which alone would bring it back.
-      if ((summary.userInputAt || summary.updatedAt) <= (hidden[summary.id] ?? 0)) continue;
-      const title = summary.title || (ALWAYS_SHOWN.has(state) ? 'New session' : '');
+      if (hiddenAt > 0 && (summary.userInputAt || summary.updatedAt) <= hiddenAt) continue;
+      const title = summary.title || (ALWAYS_SHOWN.has(summary.baseState) ? 'New session' : '');
       if (!title) continue;
-      if (live && ALWAYS_SHOWN.has(state) && (currentTime - summary.sizeCheckedAt >= SIZE_CHECK_MS || currentTime < summary.sizeCheckedAt)) {
-        summary.size = conversationSize(dir, summary.id);
-        summary.sizeCheckedAt = currentTime;
+
+      const conv = conversationStat(dir, summary.id);
+      if (live && conv.exists) {
+        const cached = liveConvs.get(summary.id);
+        if (!cached || cached.signature !== conv.signature) {
+          const shouldQuery = conv.mtimeMs > summary.modifiedAt
+            || currentTime - conv.mtimeMs < LIVE_RECHECK_MS
+            || summary.baseState === 'working'
+            || (cached?.activeSteps || 0) > 0;
+          if (shouldQuery) {
+            const res = readConversation(conv.dbFile);
+            if (res) {
+              const unchanged = cached && res.stepCount === cached.stepCount && res.activeSteps === cached.activeSteps;
+              liveConvs.set(summary.id, {
+                signature: conv.signature,
+                activeSteps: res.activeSteps,
+                stepCount: res.stepCount,
+                changedAt: unchanged ? cached.changedAt : conv.mtimeMs,
+              });
+            }
+          } else {
+            liveConvs.set(summary.id, {
+              signature: conv.signature,
+              activeSteps: 0,
+              stepCount: summary.stepCount,
+              changedAt: 0,
+            });
+          }
+        }
       }
+
+      const liveInfo = liveConvs.get(summary.id);
+      const liveActive = live && Boolean(liveInfo && liveInfo.activeSteps > 0 && !(summary.killed && summary.modifiedAt > conv.mtimeMs));
+      const effectiveBaseState = summary.baseState === 'waiting'
+        ? 'waiting'
+        : (summary.baseState === 'working' || liveActive)
+          ? 'working'
+          : (liveInfo && liveInfo.stepCount > summary.stepCount && !summary.killed)
+            ? 'done'
+            : summary.baseState;
+      const state = !live ? 'closed' : effectiveBaseState;
+      const liveAhead = Boolean(liveInfo && (liveInfo.activeSteps > 0 || liveInfo.stepCount > summary.stepCount));
+      const updatedAt = liveAhead ? Math.max(summary.updatedAt, liveInfo.changedAt || 0) : summary.updatedAt;
+      const completedAt = state === 'done'
+        ? (liveAhead ? Math.max(summary.completedAt || summary.modifiedAt || 0, liveInfo.changedAt || 0) : summary.completedAt)
+        : undefined;
 
       sessions.push({
         id: summary.id,
         kind: 'antigravity',
         state,
         activeAgents: live ? summary.activeAgents : 0,
-        completedAt: state === 'done' ? summary.completedAt : undefined,
+        completedAt,
         cwd: summary.cwd,
         repo: summary.repo,
         title,
-        updatedAt: summary.updatedAt,
+        updatedAt,
         seenAt: seen[summary.id] || 0,
         pid: 0,
-        size: summary.size,
+        size: conv.size,
       });
     }
     return sessions;
@@ -320,6 +423,7 @@ module.exports = {
   ANTIGRAVITY_DIR,
   createAntigravityReader,
   createAntigravityWatch,
+  createSharedAntigravityWatch,
   hasWaitingSteps,
   parseWorkspaceCwd,
   parseTimestamp,

@@ -7,12 +7,14 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const {
   createAntigravityReader,
+  createSharedAntigravityWatch,
   hasWaitingSteps,
   parseWorkspaceCwd,
   parseTimestamp,
   markAntigravitySeen,
   markManyAntigravitySeen,
 } = require('../src/sessions/antigravity');
+const { sharedProcessTable } = require('../src/sessions/process');
 const { hideSession, isUnseen } = require('../src/sessions/sessions');
 const { STATES, writeIcons } = require('../src/sessions/icons');
 
@@ -200,4 +202,105 @@ test('Antigravity reader caches parsed DB state across unchanged ticks and rejec
 
   // Oversized 6-byte varint tag must return false instead of looping/wrapping shift.
   assert.equal(hasWaitingSteps(Buffer.from([0x80, 0x80, 0x80, 0x80, 0x80, 0x01])), false);
+});
+
+function createConversationDb(dir, id, steps = []) {
+  const convDir = path.join(dir, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const dbFile = path.join(convDir, `${id}.db`);
+  const db = new DatabaseSync(dbFile);
+  db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0);');
+  const insert = db.prepare('INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)');
+  for (const step of steps) insert.run(step.idx, step.type ?? 132, step.status);
+  db.close();
+  return dbFile;
+}
+
+test('live conversation DB overrides stale idle summary while steps run and avoids spurious WAL unseen bumps', () => {
+  const dir = makeTemp();
+  const baseTime = Date.parse('2026-11-19T03:05:00Z');
+  const now = Date.parse('2026-11-19T03:10:00Z');
+  const hiddenFile = path.join(dir, 'hidden.json');
+  const seenFile = path.join(dir, 'seen.json');
+  createSummaryDb(dir, [
+    { id: 'c-live', title: 'Clobbered active chat', status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: false, stepCount: 10, modified: '2026-11-19 03:05:00+00:00' },
+  ]);
+  const convDb = createConversationDb(dir, 'c-live', [
+    ...Array.from({ length: 14 }, (_, idx) => ({ idx, status: 3 })),
+    { idx: 14, status: 2 },
+  ]);
+  const t1 = new Date(baseTime + 60_000);
+  fs.utimesSync(convDb, t1, t1);
+
+  const read = createAntigravityReader({ dir, hiddenFile, seenFile, running: () => true, now: () => now });
+  let [session] = read();
+  assert.equal(session.state, 'working');
+  assert.equal(session.updatedAt, t1.getTime());
+
+  // Step finishes -> transitions to done (unseen) with updated completedAt.
+  const db = new DatabaseSync(convDb);
+  db.exec('UPDATE steps SET status = 3 WHERE idx = 14');
+  db.close();
+  const t2 = new Date(baseTime + 120_000);
+  fs.utimesSync(convDb, t2, t2);
+
+  [session] = read();
+  assert.equal(session.state, 'done');
+  assert.equal(session.completedAt, t2.getTime());
+  assert.equal(isUnseen(session), true);
+
+  markAntigravitySeen('c-live', seenFile, t2.getTime());
+  [session] = read();
+  assert.equal(isUnseen(session), false);
+
+  // Subsequent mtime change with identical step_count and active_steps = 0 (WAL checkpoint) must NOT mark seen chat unseen.
+  const t3 = new Date(baseTime + 180_000);
+  fs.utimesSync(convDb, t3, t3);
+  [session] = read();
+  assert.equal(session.state, 'done');
+  assert.equal(session.completedAt, t2.getTime());
+  assert.equal(isUnseen(session), false);
+});
+
+test('parseTimestamp normalizes pre-epoch timestamps to 0 so unhidden chats stay visible', () => {
+  assert.equal(parseTimestamp('0001-01-01 00:00:00+00:00'), 0);
+  assert.equal(parseTimestamp(-62135596800000), 0);
+
+  const dir = makeTemp();
+  const now = Date.parse('2026-11-19T03:10:00Z');
+  createSummaryDb(dir, [
+    { id: 'c-zero', title: 'Subagent-less zero input time', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 5, modified: '2026-11-19 03:05:00+00:00', userInput: '0001-01-01 00:00:00+00:00' },
+  ]);
+  const read = createAntigravityReader({
+    dir,
+    hiddenFile: path.join(dir, 'hidden.json'),
+    seenFile: path.join(dir, 'seen.json'),
+    running: () => true,
+    now: () => now,
+  });
+  const sessions = read();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].id, 'c-zero');
+});
+
+test('createSharedAntigravityWatch detects agy --hub in sharedProcessTable and ignores helper processes', () => {
+  const origSnapshot = sharedProcessTable.snapshot;
+  let table;
+  sharedProcessTable.snapshot = () => table;
+  try {
+    const watch = createSharedAntigravityWatch(() => 999);
+    assert.equal(watch(), true, 'returns true before first snapshot');
+
+    table = new Map([
+      [100, { pid: 100, command: '/Users/test/.gemini/bin/agy mic-serve --addr 127.0.0.1:0' }],
+      [101, { pid: 101, command: '/Users/test/.gemini/bin/agy usage --json' }],
+      [999, { pid: 999, command: '/Users/test/.gemini/bin/agy --hub --hub-port=12345' }],
+    ]);
+    assert.equal(watch(), false);
+
+    table.set(200, { pid: 200, command: '/Users/test/.gemini/bin/agy --hub --hub-port=61040 --app_data_dir=antigravity' });
+    assert.equal(watch(), true);
+  } finally {
+    sharedProcessTable.snapshot = origSnapshot;
+  }
 });

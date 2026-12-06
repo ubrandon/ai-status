@@ -2,7 +2,7 @@
   "name": "ai-status",
   "displayName": "AI Status",
   "description": "Every open Claude Code, Codex and Antigravity chat and its state, your Codex, Claude and Antigravity allowances, and buttons to start, stop and open the repo's servers and launch its game, in the status bar.",
-  "version": "1.9.8",
+  "version": "1.9.9",
   "publisher": "local-tools",
   "license": "MIT",
   "repository": {

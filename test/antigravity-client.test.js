@@ -14,15 +14,51 @@ const {
 
 function fakeChild() {
   const child = new EventEmitter();
+  child.pid = 4242;
   child.exitCode = null;
   child.signalCode = null;
   child.killed = [];
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
   child.kill = (sig) => {
     child.killed.push(sig);
     child.signalCode = sig;
     queueMicrotask(() => child.emit('close', null, sig));
   };
   return child;
+}
+
+function sampleCliUsage() {
+  return {
+    conversation_id: '',
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5, reset_time: '2026-12-11T22:32:00Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0.1234, reset_time: '2026-12-05T22:22:53Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+            ],
+          },
+          {
+            name: 'Gemini 4 Argon',
+            buckets: [
+              { id: 'gemini-argon-wtu-weekly', window: 'weekly', remaining_fraction: 0.75, reset_time: '2026-12-11T22:32:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  };
 }
 
 test('discovers agy from ~/.gemini/bin or configured absolute path and rejects relative paths', async () => {
@@ -39,7 +75,17 @@ test('discovers agy from ~/.gemini/bin or configured absolute path and rejects r
   await assert.rejects(() => discoverAntigravity('', { homedir: path.join(tmp, 'empty'), pathEnv: '' }), /Antigravity CLI/);
 });
 
-test('normalizes RetrieveUserQuotaSummary groups, windows, and account metadata', () => {
+test('normalizes both agy usage --json and legacy RPC quota formats', () => {
+  const cli = normalizeAntigravityUsage(sampleCliUsage(), {}, 54321);
+  assert.equal(cli.updatedAt, 54321);
+  assert.equal(cli.limits.rateLimits.limitId, 'antigravity');
+  assert.equal(cli.limits.rateLimits.limitName, 'Gemini Models');
+  assert.equal(cli.limits.rateLimits.primary.windowDurationMins, 300);
+  assert.ok(Math.abs(cli.limits.rateLimits.primary.usedPercent - 87.66) < 1e-6);
+  assert.equal(cli.limits.rateLimits.secondary.windowDurationMins, 10080);
+  assert.equal(cli.limits.rateLimitsByLimitId.group_2.limitName, 'Gemini 4 Argon');
+  assert.equal(cli.limits.rateLimitsByLimitId.group_2.primary.usedPercent, 25);
+
   const quota = {
     response: {
       groups: [
@@ -83,6 +129,7 @@ test('normalizes RetrieveUserQuotaSummary groups, windows, and account metadata'
   assert.equal(normalized.limits.rateLimitsByLimitId.group_2.limitName, 'Gemini 4 Argon');
   assert.equal(normalized.limits.rateLimitsByLimitId.group_2.primary.usedPercent, 25);
   assert.equal(windowDurationMins({ window: 'daily' }), 1440);
+  assert.equal(windowDurationMins({ id: 'gemini_5h_window' }), 300);
 });
 
 test('missing or non-numeric Antigravity quota fails instead of fabricating 100%', () => {
@@ -90,75 +137,71 @@ test('missing or non-numeric Antigravity quota fails instead of fabricating 100%
   assert.throws(() => normalizeAntigravityUsage({ response: { groups: [{ displayName: 'Gemini Models', buckets: [{ window: '5h' }] }] } }), /no numeric allowance/);
 });
 
-test('readAntigravityUsage spawns short-lived hub with CSRF token, reads quota, and stops child', async () => {
+test('readAntigravityUsage runs agy usage --json without spawning a hub', async () => {
   const child = fakeChild();
   let spawnCall;
-  const calls = [];
-  const result = await readAntigravityUsage('/fake/agy', {
-    findPort: async () => 54321,
+  let spawnedPid;
+  const pending = readAntigravityUsage('/fake/agy', {
+    onSpawn: (pid) => { spawnedPid = pid; },
     spawnProcess: (binary, args, options) => {
       spawnCall = { binary, args, options };
+      queueMicrotask(() => {
+        child.stdout.emit('data', Buffer.from(JSON.stringify(sampleCliUsage()) + '\n'));
+        child.exitCode = 0;
+        child.emit('close', 0, null);
+      });
       return child;
     },
-    fetchImpl: async (url, init) => {
-      calls.push({ url, headers: init.headers });
-      assert.equal(init.headers['x-codeium-csrf-token'], spawnCall.options.env.ANTIGRAVITY_SERVER_CSRF_TOKEN);
-      if (url.endsWith('/GetAuthStatus')) {
-        return { ok: true, json: async () => ({ authResult: { hasValidAuth: true } }) };
-      }
-      if (url.endsWith('/RetrieveUserQuotaSummary')) {
-        return {
-          ok: true,
-          json: async () => ({
-            response: {
-              groups: [{
-                displayName: 'Gemini Models',
-                buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTime: '2026-11-19T07:47:51Z' }],
-              }],
-            },
-          }),
-        };
-      }
-      if (url.endsWith('/GetUserStatus')) {
-        return { ok: true, json: async () => ({ userStatus: { email: 'user@example.com', planStatus: { planInfo: { planName: 'Pro' } } } }) };
-      }
-      return { ok: false, status: 404 };
-    },
   });
+  const result = await pending;
 
   assert.equal(spawnCall.binary, '/fake/agy');
-  assert.deepEqual(spawnCall.args, ['--hub', '--hub-port=54321', '--app_data_dir=antigravity']);
+  assert.deepEqual(spawnCall.args, ['usage', '--json']);
+  assert.equal(spawnCall.args.includes('--hub'), false);
   assert.equal(spawnCall.options.shell, false);
-  assert.equal(spawnCall.options.env.AGY_ENABLE_HUB, '1');
-  assert.equal(spawnCall.options.env.AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP, '1');
-  assert.equal(spawnCall.options.env.ANTIGRAVITY_VSCODE_HOST, '1');
-  assert.equal(result.account.email, 'user@example.com');
-  assert.equal(result.limits.rateLimits.primary.usedPercent, 10);
-  assert.deepEqual(child.killed, ['SIGTERM']);
-  assert.ok(calls.some((c) => c.url.endsWith('/RetrieveUserQuotaSummary')));
+  assert.equal(spawnedPid, 4242);
+  assert.equal(result.limits.rateLimits.primary.usedPercent, 87.66);
+  assert.deepEqual(child.killed, []);
 });
 
-test('signed-out Antigravity account reports sign-in message and cleans up child', async () => {
-  const child = fakeChild();
+test('signed-out and failing agy usage --json runs report clear errors', async () => {
+  const child1 = fakeChild();
   await assert.rejects(
     () => readAntigravityUsage('/fake/agy', {
-      findPort: async () => 54322,
-      spawnProcess: () => child,
-      fetchImpl: async () => ({ ok: true, json: async () => ({ authResult: { hasValidAuth: false } }) }),
+      spawnProcess: () => {
+        queueMicrotask(() => {
+          child1.stderr.emit('data', 'You are not logged into Antigravity.\n');
+          child1.exitCode = 1;
+          child1.emit('close', 1, null);
+        });
+        return child1;
+      },
     }),
     /Sign in to Antigravity/,
   );
-  assert.deepEqual(child.killed, ['SIGTERM']);
+
+  const child2 = fakeChild();
+  await assert.rejects(
+    () => readAntigravityUsage('/fake/agy', {
+      spawnProcess: () => {
+        queueMicrotask(() => {
+          child2.stderr.emit('data', 'unexpected failure');
+          child2.exitCode = 1;
+          child2.emit('close', 1, null);
+        });
+        return child2;
+      },
+    }),
+    /could not read account usage/,
+  );
 });
 
-test('cancellation and timeouts stop the spawned Antigravity child', async () => {
+test('cancellation and timeouts stop the spawned agy usage child', async () => {
   const child = fakeChild();
   const controller = new AbortController();
   const pending = readAntigravityUsage('/fake/agy', {
-    findPort: async () => 54323,
     signal: controller.signal,
     spawnProcess: () => child,
-    fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
   });
   setTimeout(() => controller.abort(), 30);
   await assert.rejects(() => pending, /cancelled/);
@@ -168,34 +211,16 @@ test('cancellation and timeouts stop the spawned Antigravity child', async () =>
   await assert.rejects(
     () => readAntigravityUsage('/fake/agy', {
       timeoutMs: 30,
-      findPort: async () => 54324,
       spawnProcess: () => child2,
-      fetchImpl: async () => { throw new Error('ECONNREFUSED'); },
     }),
     /did not return usage in time/,
   );
   assert.deepEqual(child2.killed, ['SIGTERM']);
 });
 
-test('windowDurationMins parses underscore-delimited IDs and fetch receives an abortable signal', async () => {
+test('windowDurationMins parses underscore-delimited IDs', () => {
   assert.equal(windowDurationMins({ bucketId: 'gemini_5h_window' }), 300);
   assert.equal(windowDurationMins({ bucketId: 'quota_weekly_cap' }), 10080);
   assert.equal(windowDurationMins({ bucketId: 'limit_24h_cap' }), 1440);
   assert.equal(windowDurationMins({ bucketId: 'daily_reset' }), 1440);
-
-  const child = fakeChild();
-  let seenSignal;
-  await assert.rejects(
-    () => readAntigravityUsage('/fake/agy', {
-      timeoutMs: 200,
-      findPort: async () => 54325,
-      spawnProcess: () => child,
-      fetchImpl: async (_url, init) => {
-        seenSignal = init.signal;
-        return new Promise(() => {});
-      },
-    }),
-    /did not return usage in time/,
-  );
-  assert.equal(seenSignal?.aborted, true);
 });

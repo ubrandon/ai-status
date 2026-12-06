@@ -104,18 +104,18 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 
 ## Antigravity chats
 
-`src/sessions/antigravity.js` reads Antigravity's local database, `~/.gemini/antigravity/conversation_summaries.db`, read-only (through `node:sqlite`, falling back to `/usr/bin/sqlite3`). No hook needed.
+`src/sessions/antigravity.js` reads Antigravity's local database, `~/.gemini/antigravity/conversation_summaries.db`, read-only (through `node:sqlite`, falling back to `/usr/bin/sqlite3`), and cross-checks recent or active chats' per-conversation databases (`~/.gemini/antigravity/conversations/<id>.db`) so live step status stays accurate even when `conversation_summaries.db` is reconciled or lags behind. No hook needed.
 
-- `waiting_steps` means waiting; `CASCADE_RUN_STATUS_RUNNING`, `BUSY` or `not_fully_idle` means working; `CASCADE_RUN_STATUS_IDLE` with steps means finished (or idle if stopped).
+- `waiting_steps` means waiting; `CASCADE_RUN_STATUS_RUNNING`, `BUSY`, `not_fully_idle`, or pending/running steps (`status` 1 or 2) in the conversation database means working; `CASCADE_RUN_STATUS_IDLE` (or all steps completed ahead of the summary) with steps means finished (or idle if stopped).
 - Subagent conversations (`parent_conversation_id`, `nesting_depth`) count toward their parent and get no row of their own.
-- When no `agy --hub` process runs (checked every 10 s with `pgrep`), Antigravity chats show as not running. The hub the usage indicator starts to read the allowance isn't counted.
+- When no `agy --hub` process runs (checked from the shared `ps` snapshot every 5 s), Antigravity chats show as not running.
 - Clicking opens the chat through `antigravity.openConversation`. Seen times are kept in `~/.claude/session-status-antigravity-seen.json`. The × only hides the chat, until its next prompt.
 
 ## Allowances
 
 - Every window shows the same numbers. The last answer is kept in `~/.claude/ai-status/usage-<provider>.json`; each window reads it every 30 s, and only one window at a time asks the assistant again once it's due. A lock stops two windows asking at once, and expires after a minute if its window closed mid-read. A failed read is tried again after a minute.
 - Missing values never show as 0% or 100%. A failed refresh keeps the last numbers and marks them stale, as does a reset time that has passed.
-- Claude shows the all-models allowance, then Fable's own when reported. Codex shows Astra's own allowance when reported, otherwise the shared one, labelled "shared". Antigravity shows Gemini Models, then Argon's own when reported.
+- Claude shows the all-models allowance, then Fable's own when reported. Codex shows Astra's own allowance when reported, otherwise the shared one, labelled "shared". Antigravity runs `agy usage --json` (without starting a background hub) and shows Gemini Models, then Argon's own when reported.
 
 ### Codex
 
