@@ -108,6 +108,8 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 
 - `waiting_steps` means waiting; `CASCADE_RUN_STATUS_RUNNING`, `BUSY`, `not_fully_idle`, or pending/running steps (`status` 1 or 2) in the conversation database means working; `CASCADE_RUN_STATUS_IDLE` (or all steps completed ahead of the summary) with steps means finished (or idle if stopped).
 - Subagent conversations (`parent_conversation_id`, `nesting_depth`) count toward their parent and get no row of their own.
+- Each window's `agy --hub` writes the summaries, and one that is behind writes its older copy of a chat over a newer one for seconds or minutes. The newest copy seen of each chat (by `last_modified_time`, then `step_count`) is kept and an older one passed over, so a chat neither steps back nor drops off the list when its row falls back past 24 hours. The windows share those copies (the last day's) in `~/.claude/ai-status/antigravity-newest.json`, each looking at it and writing it at most every 5 s, so a window just opened, or one in the background that missed a copy, has them too.
+- Both databases are read on a worker thread (`antigravity-worker.js`), since a read waits when Antigravity holds the database. The list shows the last answer until the next arrives, so a slow read never holds up the editor; a read unanswered for 30 s restarts the worker.
 - When no `agy --hub` process runs (checked from the shared `ps` snapshot every 5 s), Antigravity chats show as not running.
 - Clicking opens the chat through `antigravity.openConversation`. Seen times are kept in `~/.claude/session-status-antigravity-seen.json`. The × only hides the chat, until its next prompt.
 

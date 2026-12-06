@@ -2,14 +2,20 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFile, execFileSync } = require('node:child_process');
+const { execFile } = require('node:child_process');
+const { Worker } = require('node:worker_threads');
 const { fileURLToPath } = require('node:url');
+const { readSummariesSqlite, readConversationStepsSqlite } = require('./antigravity-db');
 const { RECENT_MS, readHidden, repoName, writeAtomic } = require('./sessions');
 const { sharedProcessTable } = require('./process');
 const { readerPid } = require('../usage/shared');
 
 const ANTIGRAVITY_DIR = path.join(os.homedir(), '.gemini', 'antigravity');
 const SEEN_FILE = path.join(os.homedir(), '.claude', 'session-status-antigravity-seen.json');
+// The newest copy seen of each recent chat, shared by every window (see `newestRows`).
+const NEWEST_FILE = path.join(os.homedir(), '.claude', 'ai-status', 'antigravity-newest.json');
+// How often a window looks at that file, and at most writes it.
+const NEWEST_SYNC_MS = 5 * 1000;
 const PROCESS_CHECK_MS = 10 * 1000;
 const LIVE_RECHECK_MS = 15 * 60 * 1000;
 const ALWAYS_SHOWN = new Set(['working', 'waiting']);
@@ -20,15 +26,8 @@ const WORKING_STATUSES = new Set([
   'CASCADE_RUN_STATUS_CANCELING',
 ]);
 
-let DatabaseSync;
-try { ({ DatabaseSync } = require('node:sqlite')); } catch { DatabaseSync = undefined; }
-
-const SUMMARY_QUERY = `
-  SELECT conversation_id, title, preview, status, not_fully_idle, killed,
-         last_modified_time, last_user_input_time, workspace_uris,
-         parent_conversation_id, nesting_depth, step_count, raw_summary
-  FROM conversation_summaries
-`;
+// A read the worker hasn't answered in this long is given up on, and the worker started again.
+const WORKER_STALE_MS = 30 * 1000;
 
 function firstLine(text) {
   const prompt = String(text ?? '').trim().split('\n')[0];
@@ -101,25 +100,6 @@ function hasWaitingSteps(rawSummary) {
   return false;
 }
 
-function readSummariesSqlite(dbFile) {
-  if (!fs.existsSync(dbFile)) return [];
-  if (DatabaseSync) {
-    const db = new DatabaseSync(dbFile, { readOnly: true, timeout: 1000 });
-    try { return db.prepare(SUMMARY_QUERY).all(); }
-    finally { db.close(); }
-  }
-  // Fallback when node:sqlite is unavailable: raw_summary is hex-encoded so JSON stays valid UTF-8.
-  const query = `PRAGMA query_only=ON; SELECT conversation_id, title, preview, status, not_fully_idle, killed,
-    last_modified_time, last_user_input_time, workspace_uris, parent_conversation_id, nesting_depth, step_count,
-    hex(raw_summary) AS raw_summary_hex FROM conversation_summaries;`;
-  const stdout = execFileSync('/usr/bin/sqlite3', ['-json', '-cmd', '.timeout 1000', dbFile, query], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  if (!stdout.trim()) return [];
-  return JSON.parse(stdout).map((row) => ({
-    ...row,
-    raw_summary: row.raw_summary_hex ? Buffer.from(row.raw_summary_hex, 'hex') : null,
-  }));
-}
-
 function fileStat(file) {
   try { return fs.statSync(file); } catch { return null; }
 }
@@ -149,24 +129,6 @@ function conversationStat(dir, id) {
     mtimeMs: transcript?.mtimeMs || 0,
     signature: '',
   };
-}
-
-function readConversationStepsSqlite(convDbFile) {
-  if (!fs.existsSync(convDbFile)) return undefined;
-  const query = 'SELECT COUNT(*) AS step_count, COALESCE(SUM(CASE WHEN status IN (1, 2) THEN 1 ELSE 0 END), 0) AS active_steps FROM steps';
-  try {
-    let row;
-    if (DatabaseSync) {
-      const db = new DatabaseSync(convDbFile, { readOnly: true, timeout: 250 });
-      try { row = db.prepare(query).get(); }
-      finally { db.close(); }
-    } else {
-      const stdout = execFileSync('/usr/bin/sqlite3', ['-json', '-cmd', '.timeout 250', convDbFile, `PRAGMA query_only=ON; ${query};`], { encoding: 'utf8', maxBuffer: 1024 * 1024 });
-      row = stdout.trim() ? JSON.parse(stdout)[0] : undefined;
-    }
-    if (!row) return undefined;
-    return { stepCount: Number(row.step_count) || 0, activeSteps: Number(row.active_steps) || 0 };
-  } catch { return undefined; }
 }
 
 function dbSignature(dbFile) {
@@ -210,6 +172,61 @@ function createSharedAntigravityWatch(reader = () => readerPid('antigravity')) {
   };
 }
 
+// The database reads, made on a worker thread. `take` hands back the answer to an earlier request, as `{ signature,
+// value }` with the file's signature when it was asked for, or undefined while there is none, and asks again when the
+// file has changed since. A list drawn meanwhile uses what it already had, so a busy database never holds it up.
+function createBackgroundDb({ staleMs = WORKER_STALE_MS, now = Date.now } = {}) {
+  let worker;
+  let nextId = 0;
+  const slots = new Map();
+  const dropPending = () => { for (const slot of slots.values()) slot.pending = undefined; };
+  function stop() {
+    const old = worker;
+    worker = undefined;
+    dropPending();
+    if (old) void old.terminate();
+  }
+  function start() {
+    const started = new Worker(path.join(__dirname, 'antigravity-worker.js'));
+    started.unref();
+    started.on('message', ({ id, value, error }) => {
+      for (const slot of slots.values()) {
+        if (slot.pending?.id !== id) continue;
+        if (error === undefined) slot.done = { signature: slot.pending.signature, value };
+        slot.pending = undefined;
+      }
+    });
+    const gone = () => { if (worker === started) { worker = undefined; dropPending(); } };
+    started.on('error', gone);
+    started.on('exit', gone);
+    return started;
+  }
+  return {
+    take(kind, file, signature, direct) {
+      const key = `${kind}:${file}`;
+      let slot = slots.get(key);
+      if (!slot) slots.set(key, slot = {});
+      const done = slot.done;
+      slot.done = undefined;
+      if (slot.pending && now() - slot.pending.at > staleMs) stop();
+      if (!slot.pending && (!done || done.signature !== signature)) {
+        try {
+          worker ??= start();
+          slot.pending = { id: ++nextId, signature, at: now() };
+          worker.postMessage({ id: slot.pending.id, kind, file });
+        } catch {
+          // No worker threads here: read on this thread, as before.
+          slot.pending = undefined;
+          return { signature, value: direct(file) };
+        }
+      }
+      return done;
+    },
+    forget(kind, file) { slots.delete(`${kind}:${file}`); },
+    dispose: stop,
+  };
+}
+
 function createAntigravityReader({
   dir = ANTIGRAVITY_DIR,
   hiddenFile,
@@ -217,11 +234,100 @@ function createAntigravityReader({
   running = createSharedAntigravityWatch(),
   readRows = readSummariesSqlite,
   readConversation = readConversationStepsSqlite,
+  background = false,
+  newestFile,
   now = Date.now,
 } = {}) {
   const dbFile = path.join(dir, 'conversation_summaries.db');
   let cache = { signature: '', summaries: [] };
+  let shared = { checkedAt: -Infinity, wroteAt: -Infinity, signature: '', text: '' };
+  let adoptedSince = false;
   const liveConvs = new Map();
+  const newest = new Map();
+  // In the extension the reads run on a worker thread (`background`), and the list shows the last answer until the
+  // next one arrives; otherwise they run here, at once.
+  const db = background ? createBackgroundDb({ now }) : undefined;
+  const conversationFile = (id) => path.join(dir, 'conversations', `${id}.db`);
+  const fetchRows = (signature) => (db ? db.take('summaries', dbFile, signature, readRows) : { signature, value: readRows(dbFile) });
+  const fetchConversation = (file, signature) => (db ? db.take('conversation', file, signature, readConversation) : { signature, value: readConversation(file) });
+
+  // Each window's `agy --hub` writes the summaries, and one behind the others writes its older copy of a chat over a
+  // newer one, for seconds or minutes: a chat at work steps back, and one carried on today can fall back to
+  // yesterday's row and off the list. So the newest copy seen of each chat is kept, and an older one is passed over.
+  const versionOf = (row) => ({ modifiedAt: parseTimestamp(row.last_modified_time), steps: Number(row.step_count) || 0, row });
+  const older = (version, known) => version.modifiedAt < known.modifiedAt || (version.modifiedAt === known.modifiedAt && version.steps < known.steps);
+
+  // A window just opened has seen nothing yet, and one in the background looks less often and can miss a newer copy,
+  // so the windows share what they know in `newestFile`. Takes from it every copy newer than this window's own;
+  // returns whether it took any.
+  function adoptShared(currentTime, force = false) {
+    if (!newestFile) return false;
+    if (!force && currentTime >= shared.checkedAt && currentTime - shared.checkedAt < NEWEST_SYNC_MS) return false;
+    shared.checkedAt = currentTime;
+    const signature = dbSignature(newestFile);
+    if (signature === shared.signature) return false;
+    shared.signature = signature;
+    let entries;
+    try {
+      shared.text = fs.readFileSync(newestFile, 'utf8');
+      entries = JSON.parse(shared.text);
+    } catch { return false; }
+    if (!entries || typeof entries !== 'object') return false;
+    let adopted = false;
+    for (const [id, entry] of Object.entries(entries)) {
+      if (!entry || typeof entry !== 'object' || entry.conversation_id !== id) continue;
+      const version = versionOf({ ...entry, raw_summary: typeof entry.raw_summary === 'string' ? Buffer.from(entry.raw_summary, 'base64') : null });
+      const known = newest.get(id);
+      if (known && !older(known, version)) continue;
+      newest.set(id, version);
+      adopted = true;
+    }
+    return adopted;
+  }
+
+  // Writes this window's newest copies of the chats still listed (the last day's), after taking in any the file has
+  // that this window lacks, so two windows writing in turn settle on the newest of both.
+  function shareNewest(currentTime) {
+    if (!newestFile || !cache.ids) return;
+    if (currentTime >= shared.wroteAt && currentTime - shared.wroteAt < NEWEST_SYNC_MS) return;
+    shared.wroteAt = currentTime;
+    if (adoptShared(currentTime, true)) adoptedSince = true;
+    const entries = {};
+    for (const id of [...newest.keys()].sort()) {
+      const { modifiedAt, row } = newest.get(id);
+      if (!cache.ids.has(id) || modifiedAt < currentTime - RECENT_MS) continue;
+      entries[id] = { ...row, raw_summary: row.raw_summary?.length ? Buffer.from(row.raw_summary).toString('base64') : null };
+    }
+    const text = JSON.stringify(entries);
+    if (text === shared.text) return;
+    try {
+      fs.mkdirSync(path.dirname(newestFile), { recursive: true });
+      writeAtomic(newestFile, text);
+      shared.text = text;
+      shared.signature = dbSignature(newestFile);
+    } catch { /* the next look tries again */ }
+  }
+
+  function newestRows(rows) {
+    const ids = new Set();
+    const kept = [];
+    for (const row of rows) {
+      if (!row || typeof row.conversation_id !== 'string' || !row.conversation_id) continue;
+      const id = row.conversation_id;
+      ids.add(id);
+      const version = versionOf(row);
+      const known = newest.get(id);
+      if (known && older(version, known)) {
+        kept.push(known.row);
+        continue;
+      }
+      newest.set(id, version);
+      kept.push(row);
+    }
+    for (const id of newest.keys()) if (!ids.has(id)) newest.delete(id);
+    cache.ids = ids;
+    return kept;
+  }
 
   function buildSummaries(rows) {
     const entries = rows
@@ -308,27 +414,39 @@ function createAntigravityReader({
     return summaries;
   }
 
-  function loadSummaries() {
+  function loadSummaries(currentTime) {
+    const adopted = adoptShared(currentTime) || adoptedSince;
     const signature = dbSignature(dbFile);
-    if (signature && signature === cache.signature) return cache.summaries;
+    const unchanged = Boolean(signature) && signature === cache.signature;
+    if (unchanged && !(adopted && cache.rows)) {
+      shareNewest(currentTime);
+      return cache.summaries;
+    }
     try {
-      const summaries = buildSummaries(readRows(dbFile));
-      cache = { signature, summaries };
+      // Copies taken from the other windows are applied to the rows already read; otherwise the database is read.
+      const read = unchanged ? { signature, value: cache.rows } : fetchRows(signature);
+      if (!read) return cache.summaries;
+      adoptedSince = false;
+      const summaries = buildSummaries(newestRows(read.value));
+      cache = { signature: read.signature, summaries, rows: read.value, ids: cache.ids };
       const ids = new Set(summaries.map((summary) => summary.id));
       for (const id of liveConvs.keys()) {
-        if (!ids.has(id)) liveConvs.delete(id);
+        if (ids.has(id)) continue;
+        liveConvs.delete(id);
+        db?.forget('conversation', conversationFile(id));
       }
+      shareNewest(currentTime);
       return summaries;
     } catch { return cache.summaries; }
   }
 
-  return function readAntigravitySessions(options = {}) {
+  function readAntigravitySessions(options = {}) {
     const currentTime = now();
     const since = currentTime - RECENT_MS;
     const hidden = options.hidden ?? readHidden(hiddenFile);
     const seen = readSeen(seenFile);
     const live = running();
-    const summaries = loadSummaries();
+    const summaries = loadSummaries(currentTime);
     const sessions = [];
     for (const summary of summaries) {
       if (!ALWAYS_SHOWN.has(summary.baseState) && summary.updatedAt < since) continue;
@@ -347,11 +465,12 @@ function createAntigravityReader({
             || summary.baseState === 'working'
             || (cached?.activeSteps || 0) > 0;
           if (shouldQuery) {
-            const res = readConversation(conv.dbFile);
+            const read = fetchConversation(conv.dbFile, conv.signature);
+            const res = read?.value;
             if (res) {
               const unchanged = cached && res.stepCount === cached.stepCount && res.activeSteps === cached.activeSteps;
               liveConvs.set(summary.id, {
-                signature: conv.signature,
+                signature: read.signature,
                 activeSteps: res.activeSteps,
                 stepCount: res.stepCount,
                 changedAt: unchanged ? cached.changedAt : conv.mtimeMs,
@@ -400,7 +519,9 @@ function createAntigravityReader({
       });
     }
     return sessions;
-  };
+  }
+  readAntigravitySessions.dispose = () => db?.dispose();
+  return readAntigravitySessions;
 }
 
 function readSeen(file = SEEN_FILE) {
@@ -421,6 +542,7 @@ function markAntigravitySeen(id, file = SEEN_FILE, now = Date.now()) {
 
 module.exports = {
   ANTIGRAVITY_DIR,
+  NEWEST_FILE,
   createAntigravityReader,
   createAntigravityWatch,
   createSharedAntigravityWatch,

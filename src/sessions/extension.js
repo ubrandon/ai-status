@@ -2,7 +2,7 @@
 const vscode = require('vscode');
 const { createReader, createOrder, readHidden, sizeLabel, summarize, isUnseen, markSeen, endSession, unhideAll, requestOpen, claimOpenRequest, folderFor, repoRoot, groupByRepo, ago } = require('./sessions');
 const { createCodexReader, markCodexSeen, markManyCodexSeen } = require('./codex');
-const { createAntigravityReader, markAntigravitySeen, markManyAntigravitySeen } = require('./antigravity');
+const { NEWEST_FILE, createAntigravityReader, markAntigravitySeen, markManyAntigravitySeen } = require('./antigravity');
 const { writeIcons } = require('./icons');
 const { sessionKey, readTabs, createSelection } = require('./selection');
 
@@ -29,12 +29,16 @@ const VIEWS = {
 function activate(context) {
   const readClaude = createReader();
   const readCodex = createCodexReader();
-  const readAntigravity = createAntigravityReader();
+  const readAntigravity = createAntigravityReader({ background: true, newestFile: NEWEST_FILE });
   const order = createOrder();
-  // A failure reading one kind of chat leaves the others listed.
+  // A failure reading one kind of chat leaves the others listed, and that kind as it last read.
+  const lastRead = new Map();
   const readSessions = () => {
     const hidden = readHidden();
-    return [readClaude, readCodex, readAntigravity].flatMap((read) => { try { return read({ hidden }); } catch (error) { console.error(error); return []; } });
+    return [readClaude, readCodex, readAntigravity].flatMap((read) => {
+      try { lastRead.set(read, read({ hidden })); } catch (error) { console.error(error); }
+      return lastRead.get(read) ?? [];
+    });
   };
   const changed = new vscode.EventEmitter();
   let chatIcons = {};
@@ -281,7 +285,7 @@ function activate(context) {
   const timer = setInterval(tick, POLL_MS);
   let attempts = 0;
   const retry = attachViews() ? undefined : setInterval(() => { if (attachViews() || ++attempts >= VIEW_RETRIES) clearInterval(retry); }, VIEW_RETRY_MS);
-  context.subscriptions.push(bar, changed, { dispose: () => { disposed = true; clearInterval(timer); clearInterval(retry); } },
+  context.subscriptions.push(bar, changed, { dispose: () => { disposed = true; clearInterval(timer); clearInterval(retry); readAntigravity.dispose?.(); } },
     vscode.commands.registerCommand('claudeSessionStatus.open', open),
     vscode.commands.registerCommand('claudeSessionStatus.pick', pick),
     vscode.commands.registerCommand('claudeSessionStatus.markAllSeen', markAllSeen),

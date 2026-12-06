@@ -304,3 +304,120 @@ test('createSharedAntigravityWatch detects agy --hub in sharedProcessTable and i
     sharedProcessTable.snapshot = origSnapshot;
   }
 });
+
+test('an older copy of a chat written over a newer one is passed over, so the chat neither steps back nor leaves the list', () => {
+  const dir = makeTemp();
+  const now = Date.parse('2026-11-19T03:10:00Z');
+  const row = (fields) => ({
+    conversation_id: 'c-day', title: 'Carried on today', preview: '', killed: 0, not_fully_idle: 0,
+    workspace_uris: '["file:///Users/test/repo"]', parent_conversation_id: '', nesting_depth: 0, raw_summary: null, ...fields,
+  });
+  const today = row({ status: 'CASCADE_RUN_STATUS_IDLE', step_count: 184, last_modified_time: '2026-11-19 03:05:00+00:00', last_user_input_time: '2026-11-19 03:00:00+00:00' });
+  const yesterday = row({ status: 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle: 1, step_count: 170, last_modified_time: '2026-11-17 20:34:00+00:00', last_user_input_time: '2026-11-17 20:20:00+00:00' });
+  const behind = row({ status: 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle: 1, step_count: 180, last_modified_time: '2026-11-19 03:05:00+00:00', last_user_input_time: '2026-11-19 03:00:00+00:00' });
+  const later = row({ status: 'CASCADE_RUN_STATUS_RUNNING', not_fully_idle: 1, step_count: 150, last_modified_time: '2026-11-19 03:09:00+00:00', last_user_input_time: '2026-11-19 03:08:00+00:00' });
+  let rows = [today];
+  const dbFile = path.join(dir, 'conversation_summaries.db');
+  const write = (next) => { rows = next; fs.writeFileSync(dbFile, String(Math.random())); };
+  write([today]);
+  const read = createAntigravityReader({ dir, hiddenFile: path.join(dir, 'hidden.json'), seenFile: path.join(dir, 'seen.json'), running: () => true, readRows: () => rows, now: () => now });
+  const shown = () => read().map((session) => [session.id, session.state, session.updatedAt]);
+  const fresh = [['c-day', 'done', Date.parse('2026-11-19T03:05:00Z')]];
+  assert.deepEqual(shown(), fresh);
+
+  // Yesterday's copy, more than a day old: alone it would take the chat off the list.
+  write([yesterday]);
+  assert.deepEqual(shown(), fresh);
+  // A copy from the same moment with fewer steps, still saying it runs.
+  write([behind]);
+  assert.deepEqual(shown(), fresh);
+  // A later change is taken as it is, fewer steps and all (the chat was rolled back and prompted again).
+  write([later]);
+  assert.deepEqual(shown(), [['c-day', 'working', Date.parse('2026-11-19T03:09:00Z')]]);
+  // A chat deleted from the database goes, and is not remembered if its id returns.
+  write([]);
+  assert.deepEqual(shown(), []);
+  write([{ ...yesterday, status: 'CASCADE_RUN_STATUS_IDLE', not_fully_idle: 0 }]);
+  assert.deepEqual(shown(), []);
+});
+
+test('in the background the databases are read on a worker thread, and the list shows the last answer meanwhile', async () => {
+  const dir = makeTemp();
+  const now = Date.parse('2026-11-19T03:10:00Z');
+  createSummaryDb(dir, [
+    { id: 'c-bg', title: 'Read off the main thread', status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 10, modified: '2026-11-19 03:05:00+00:00' },
+  ]);
+  const convDb = createConversationDb(dir, 'c-bg', [...Array.from({ length: 11 }, (_, idx) => ({ idx, status: 3 })), { idx: 11, status: 2 }]);
+  fs.utimesSync(convDb, new Date(now - 60_000), new Date(now - 60_000));
+  const read = createAntigravityReader({ dir, hiddenFile: path.join(dir, 'hidden.json'), seenFile: path.join(dir, 'seen.json'), running: () => true, background: true, now: () => now });
+  const until = async (check) => {
+    for (let tries = 0; tries < 200; tries++) {
+      const sessions = read();
+      if (check(sessions)) return sessions;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return read();
+  };
+  try {
+    // Nothing has been read yet, and the first call doesn't wait for it.
+    assert.deepEqual(read(), []);
+    assert.equal((await until((sessions) => sessions.length === 1))[0].title, 'Read off the main thread');
+    // The chat's own database, read the same way, shows the step still running.
+    assert.equal((await until((sessions) => sessions[0]?.state === 'working'))[0].state, 'working');
+
+    // A change to the summaries arrives on a later call.
+    const db = new DatabaseSync(path.join(dir, 'conversation_summaries.db'));
+    db.exec("UPDATE conversation_summaries SET title = 'Renamed', last_modified_time = '2026-11-19 03:06:00+00:00'");
+    db.close();
+    assert.equal((await until((sessions) => sessions[0]?.title === 'Renamed'))[0].title, 'Renamed');
+  } finally {
+    read.dispose();
+  }
+});
+
+test('windows share the newest copies, so one opened after an older copy was written still lists the chat', () => {
+  const dir = makeTemp();
+  let now = Date.parse('2026-11-19T03:10:00Z');
+  const row = (fields) => ({
+    conversation_id: 'c-day', title: 'Carried on today', preview: '', killed: 0, not_fully_idle: 0, status: 'CASCADE_RUN_STATUS_IDLE',
+    workspace_uris: '["file:///Users/test/repo"]', parent_conversation_id: '', nesting_depth: 0, ...fields,
+  });
+  const today = row({ step_count: 184, last_modified_time: '2026-11-19 03:05:00+00:00', last_user_input_time: '2026-11-19 03:00:00+00:00', raw_summary: waitingProto() });
+  const yesterday = row({ step_count: 170, last_modified_time: '2026-11-17 20:34:00+00:00', last_user_input_time: '2026-11-17 20:20:00+00:00', raw_summary: null });
+  let rows = [today];
+  const dbFile = path.join(dir, 'conversation_summaries.db');
+  const newestFile = path.join(dir, 'shared', 'antigravity-newest.json');
+  const write = (next) => { rows = next; fs.writeFileSync(dbFile, String(Math.random())); };
+  const open = () => createAntigravityReader({ dir, hiddenFile: path.join(dir, 'hidden.json'), seenFile: path.join(dir, 'seen.json'), running: () => true, readRows: () => rows, newestFile, now: () => now });
+  const shown = (read) => read().map((session) => [session.id, session.state]);
+  write([today]);
+  const first = open();
+  // The blob that says the chat waits for an answer comes through the file whole.
+  assert.deepEqual(shown(first), [['c-day', 'waiting']]);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(newestFile, 'utf8'))), ['c-day']);
+
+  // An older copy lands, and then a window opens: on its own it would not list the chat.
+  write([yesterday]);
+  assert.deepEqual(shown(createAntigravityReader({ dir, hiddenFile: path.join(dir, 'hidden.json'), seenFile: path.join(dir, 'seen.json'), running: () => true, readRows: () => rows, now: () => now })), []);
+  const second = open();
+  assert.deepEqual(shown(second), [['c-day', 'waiting']]);
+
+  // A window that only ever saw the older copy takes the newer one from the file on its next look at it.
+  fs.rmSync(newestFile);
+  const behind = open();
+  assert.deepEqual(shown(behind), []);
+  now += 6000;
+  assert.deepEqual(shown(first), [['c-day', 'waiting']]);
+  now += 6000;
+  assert.deepEqual(shown(behind), [['c-day', 'waiting']]);
+
+  // A chat deleted from the database leaves the file too, and a damaged file is ignored.
+  write([]);
+  now += 6000;
+  assert.deepEqual(shown(first), []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(newestFile, 'utf8')), {});
+  fs.writeFileSync(newestFile, '{not json');
+  write([today]);
+  now += 6000;
+  assert.deepEqual(shown(open()), [['c-day', 'waiting']]);
+});
