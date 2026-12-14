@@ -5,6 +5,7 @@ const { createCodexReader, markCodexSeen, markManyCodexSeen } = require('./codex
 const { NEWEST_FILE, createAntigravityReader, markAntigravitySeen, markManyAntigravitySeen } = require('./antigravity');
 const { writeIcons } = require('./icons');
 const { sessionKey, readTabs, createSelection } = require('./selection');
+const { createWindowList, recentRepos, repoRows } = require('./repos');
 
 const POLL_MS = 1000;
 // A window not in front only keeps its badge and status bar right, so it looks less often; focusing it refreshes at once.
@@ -45,6 +46,11 @@ function activate(context) {
   try { chatIcons = writeIcons(vscode.Uri.joinPath(context.globalStorageUri, 'icons').fsPath); } catch (error) { console.error(error); }
   let sessions = [];
   const groups = { claude: [], chats: [] };
+  const windows = createWindowList(vscode.Uri.joinPath(context.globalStorageUri, 'windows').fsPath);
+  windows.update(workspacePaths());
+  let others = [];
+  let recent = [];
+  let historyVersion = 0;
   let signature = '';
   const selection = createSelection();
   let visible = new Set();
@@ -70,8 +76,8 @@ function activate(context) {
         treeDataProvider: {
           onDidChangeTreeData: changed.event,
           getTreeItem: (element) => toTreeItem(element, icons, marker(element)),
-          getChildren: (group) => (group ? group.sessions : groups[name]),
-          getParent: (element) => (element.sessions ? undefined : groups[name].find((group) => group.sessions.includes(element))),
+          getChildren: (element) => element ? element.sessions ?? element.buttons ?? [] : groups[name],
+          getParent: (element) => groups[name].find((group) => (group.sessions ?? group.buttons).includes(element)),
         },
       });
     } catch { return false; }
@@ -80,6 +86,17 @@ function activate(context) {
     return true;
   }
   const attachViews = () => Object.keys(VIEWS).map(attachView).every(Boolean);
+
+  async function refreshHistory() {
+    const version = ++historyVersion;
+    let repos;
+    try {
+      repos = await recentRepos(await vscode.commands.executeCommand('_workbench.getRecentlyOpened'));
+    } catch { return; } // Some editors lack this command. Keep the repos from chat history.
+    if (disposed || version !== historyVersion) return;
+    recent = repos;
+    syncUi();
+  }
 
   function syncUi() {
     const folders = workspacePaths();
@@ -91,12 +108,16 @@ function activate(context) {
     const byKinds = new Map();
     for (const name of Object.keys(VIEWS)) {
       const kindsKey = VIEWS[name].kinds.join(',');
-      if (!byKinds.has(kindsKey)) byKinds.set(kindsKey, groupByRepo(ofKind(...VIEWS[name].kinds), folders));
+      if (!byKinds.has(kindsKey)) {
+        const list = groupByRepo(ofKind(...VIEWS[name].kinds), folders);
+        byKinds.set(kindsKey, repoRows(list, folders, others, recent, (session) => visible.has(sessionKey(session))));
+      }
       groups[name] = byKinds.get(kindsKey);
     }
     // Only what the lists and status bar show: a chat at work writes messages all the time, which changes none of it.
     const shown = (session) => [sessionKey(session), session.state, session.title, isUnseen(session), ago(session.updatedAt), session.size, session.activeAgents, session.cwd, session.pid];
-    const next = JSON.stringify([[...byKinds.values()].map((list) => list.map((group) => [group.key, group.current, group.sessions.map(shown)])), sessionKey(selection.current(sessions)), [...visible]]);
+    const rows = [...byKinds.values()].map((list) => list.map((group) => group.buttons ?? [group.key, group.current, group.inWindow]));
+    const next = JSON.stringify([rows, sessions.map(shown), sessionKey(selection.current(sessions)), [...visible]]);
     if (next !== signature) {
       signature = next;
       render();
@@ -105,8 +126,13 @@ function activate(context) {
     highlight();
   }
 
-  function refresh() {
+  function refresh(checkHistory = false) {
     refreshedAt = Date.now();
+    const next = windows.others();
+    if (checkHistory || !historyVersion || JSON.stringify(next) !== JSON.stringify(others)) {
+      others = next;
+      void refreshHistory();
+    }
     // Only the focused window claims, so a repo open in two windows switches the one just brought forward.
     const request = vscode.window.state.focused && claimOpenRequest(workspacePaths());
     sessions = readSessions();
@@ -131,20 +157,24 @@ function activate(context) {
     return sessions.filter((session) => kinds.includes(session.kind));
   }
 
+  function selectedRow(name) {
+    return selection.current(groups[name].flatMap((group) => group.sessions ?? []));
+  }
+
   function highlight() {
     if (opening || disposed) return;
     for (const [name, view] of Object.entries(views)) {
       if (!view.visible || revealing.has(view)) continue;
-      const current = selection.current(ofKind(...VIEWS[name].kinds));
+      const current = selectedRow(name);
       // A group selection clears a stale chat highlight without moving keyboard
       // focus. TreeView has no public API for setting an empty selection.
-      const target = current ?? (view.selection[0]?.id && groups[name].find((group) => group.sessions.some((session) => sessionKey(session) === sessionKey(view.selection[0]))));
+      const target = current ?? (view.selection[0]?.id && groups[name].find((group) => group.sessions?.some((session) => sessionKey(session) === sessionKey(view.selection[0]))));
       if (!target || view.selection[0] === target || (current && sessionKey(view.selection[0]) === sessionKey(current))) continue;
       revealing.add(view);
       Promise.resolve(view.reveal(target, { select: true, focus: false })).then(() => {
         revealing.delete(view);
         // An older reveal may finish after a newer choice. Correct it in order.
-        if (sessionKey(selection.current(ofKind(...VIEWS[name].kinds))) !== sessionKey(current)) highlight();
+        if (sessionKey(selectedRow(name)) !== sessionKey(current)) highlight();
       }, () => { revealing.delete(view); });
     }
   }
@@ -170,6 +200,15 @@ function activate(context) {
       const counts = summarize(ofKind(...VIEWS[name].kinds));
       const active = counts.working + counts.waiting;
       view.badge = active ? { value: active, tooltip: `${counts.working} working, ${counts.waiting} need input` } : undefined;
+    }
+  }
+
+  async function openRepo(folder) {
+    if (!groups.chats.some((group) => group.buttons?.some((button) => button.key === folder))) return;
+    try {
+      await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(folder), { forceNewWindow: true, forceLocalWindow: true });
+    } catch (error) {
+      void vscode.window.showErrorMessage(`Could not open repo: ${error.message ?? error}`);
     }
   }
 
@@ -285,7 +324,8 @@ function activate(context) {
   const timer = setInterval(tick, POLL_MS);
   let attempts = 0;
   const retry = attachViews() ? undefined : setInterval(() => { if (attachViews() || ++attempts >= VIEW_RETRIES) clearInterval(retry); }, VIEW_RETRY_MS);
-  context.subscriptions.push(bar, changed, { dispose: () => { disposed = true; clearInterval(timer); clearInterval(retry); readAntigravity.dispose?.(); } },
+  context.subscriptions.push(bar, changed, windows, { dispose: () => { disposed = true; clearInterval(timer); clearInterval(retry); readAntigravity.dispose?.(); } },
+    vscode.commands.registerCommand('aiStatus.openRepo', openRepo),
     vscode.commands.registerCommand('claudeSessionStatus.open', open),
     vscode.commands.registerCommand('claudeSessionStatus.pick', pick),
     vscode.commands.registerCommand('claudeSessionStatus.markAllSeen', markAllSeen),
@@ -295,8 +335,8 @@ function activate(context) {
     if (event) context.subscriptions.push(event(syncUi));
   }
   context.subscriptions.push(
-    vscode.window.onDidChangeWindowState((state) => { if (state.focused) refresh(); }),
-    vscode.workspace.onDidChangeWorkspaceFolders(refresh),
+    vscode.window.onDidChangeWindowState((state) => { if (state.focused) refresh(true); }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => { windows.update(workspacePaths()); refresh(true); }),
   );
   refresh();
 }
@@ -307,16 +347,34 @@ function workspacePaths() {
 }
 
 function toTreeItem(element, icons, marker) {
-  return element.sessions ? toGroupItem(element) : toSessionItem(element, icons, marker);
+  if (element.buttons) {
+    const item = new vscode.TreeItem('Recently opened', vscode.TreeItemCollapsibleState.Expanded);
+    item.id = 'recent-repos';
+    item.description = 'closed repos';
+    item.iconPath = new vscode.ThemeIcon('history');
+    return item;
+  }
+  if (element.sessions) return toGroupItem(element);
+  if (element.key) {
+    const item = new vscode.TreeItem(element.name);
+    item.id = `open-repo:${element.key}`;
+    item.description = [element.unseen && `${element.unseen} unread`, 'Open ↗'].filter(Boolean).join(' · ');
+    item.tooltip = `Open ${element.key} in a new window`;
+    item.iconPath = new vscode.ThemeIcon('folder');
+    item.command = { command: 'aiStatus.openRepo', title: 'Open repo', arguments: [element.key] };
+    return item;
+  }
+  return toSessionItem(element, icons, marker);
 }
 
 function toGroupItem(group) {
   const { working, waiting } = summarize(group.sessions);
   const item = new vscode.TreeItem(group.name, vscode.TreeItemCollapsibleState.Expanded);
   item.id = `repo:${group.key}`;
-  item.description = [group.current && 'this window', working && `${working} working`, waiting && `${waiting} waiting`].filter(Boolean).join(' · ');
+  const location = group.current ? 'this window' : group.inWindow ? 'other window' : group.key && 'background';
+  item.description = [location, working && `${working} working`, waiting && `${waiting} waiting`].filter(Boolean).join(' · ');
   item.tooltip = group.key;
-  item.iconPath = new vscode.ThemeIcon(group.current ? 'root-folder-opened' : 'root-folder');
+  item.iconPath = new vscode.ThemeIcon(group.inWindow ? 'root-folder-opened' : 'root-folder');
   return item;
 }
 

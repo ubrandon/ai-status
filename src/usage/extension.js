@@ -42,7 +42,7 @@ function createIndicator(context, provider) {
     if (error) tip.appendText(`${error}\n\n`);
     if (summary?.stale) tip.appendText('A reported window has reached its reset time. Refresh to check the new allowance.\n\n');
     if (snapshot) {
-      tip.appendText(`Account: ${snapshot.account.email || `${provider.name} account`} (${snapshot.account.planType || 'plan unavailable'})\n\n`);
+      tip.appendText(`Account: ${snapshot.account?.email || `${provider.name} account`} (${snapshot.account?.planType || 'plan unavailable'})\n\n`);
       for (const bucket of buckets(snapshot.limits)) {
         tip.appendText(`${bucket.limitName || bucket.limitId || provider.name}\n`);
         const limits = windows(bucket);
@@ -57,7 +57,13 @@ function createIndicator(context, provider) {
       }
       tip.appendText(`Last updated: ${new Date(snapshot.updatedAt).toLocaleTimeString()}\n\n`);
     }
-    tip.appendText(`Claude shows the overall all-models allowance, then Fable's own allowance when reported. Codex shows Astra when a separate limit is reported; otherwise the shared account allowance. Antigravity shows the Gemini Models allowance, then Argon's own allowance when reported. The status bar shows what is left in each window, shortest first, with when it resets (a time today, or a weekday). All reported limits are listed above. Reads the local ${provider.name} account, which can differ from Chat. Click to refresh.\n\n`);
+    if (provider.id === 'codex' && summary) {
+      if (summary.model === 'Astra') tip.appendText('Codex reports a separate Astra limit. Each percentage applies to its own allowance.\n\n');
+      else if (summary.remaining != null) tip.appendText('Codex reports a shared allowance with no separate Astra limit. Different models can use it at different rates.\n\n');
+    }
+    if (provider.id === 'claude') tip.appendText('Claude shows the allowance for all models, then Fable’s own limit when reported.\n\n');
+    if (provider.id === 'antigravity') tip.appendText('Antigravity shows the Gemini Models allowance, then Argon’s own limit when reported.\n\n');
+    tip.appendText(`Percentages show how much is left, shortest window first. Parentheses show the next reset in local time. This uses the local ${provider.name} account, which can differ from Chat. Click to refresh.\n\n`);
     tip.appendMarkdown(`[Account dashboard](${provider.dashboard}) · [Settings](command:${prefix}.settings)`);
     tip.isTrusted = { enabledCommands: [`${prefix}.settings`] };
     bar.tooltip = tip;
@@ -85,16 +91,10 @@ function createIndicator(context, provider) {
   async function refresh(force = false) {
     if (busy || disposed) return;
     const shared = readShared(provider.id);
-    if (!force) {
-      adopt(shared);
-      // Drawn again even with nothing new, so the reset countdown and the stale mark follow the clock.
-      if (!due(shared, refreshMs())) { if (!disposed) render(); return; }
-    } else if (shared && shared.at > adoptedAt) {
-      adoptedAt = shared.at;
-      if (shared.snapshot) snapshot = shared.snapshot;
-      failures = shared.failures || 0;
-    }
-    const release = claim(provider.id) ?? (force ? () => {} : undefined);
+    adopt(shared);
+    // A click skips the timer but still shares an in-progress read with the other windows.
+    if (!force && !due(shared, refreshMs())) { if (!disposed) render(); return; }
+    const release = claim(provider.id);
     if (elsewhere !== !release) { elsewhere = !release; render(); }
     if (!release) return;
     busy = true;

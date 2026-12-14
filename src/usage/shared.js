@@ -25,7 +25,7 @@ function writeShared(id, value, dir = DIR) {
     fs.mkdirSync(dir, { recursive: true });
     const file = cacheFile(id, dir);
     temporary = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(value));
+    fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
     fs.renameSync(temporary, file);
   } catch {
     if (temporary) try { fs.unlinkSync(temporary); } catch { /* never written */ }

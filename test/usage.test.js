@@ -33,13 +33,13 @@ test('passed reset timestamp is stale rather than assumed replenished', () => {
   assert.equal(summarize(result, 100000).remaining, 20);
 });
 
-test('Astra takes precedence over shared Codex and unrelated model allowances', () => {
+test('Astra appears beside shared Codex without including unrelated models', () => {
   const result = { rateLimitsByLimitId: {
     codex: { primary: { usedPercent: 80 } },
     spark: { primary: { usedPercent: 99 } },
     'gpt-6-astra': { primary: { usedPercent: 10 }, secondary: { usedPercent: 25 } }
   } };
-  assert.equal(summarize(result).text, 'Codex Astra 75%');
+  assert.equal(summarize(result).text, 'Codex (shared) 20% · Astra 75%');
 });
 
 test('model display names are matched without confusing partial names', () => {
@@ -48,7 +48,7 @@ test('model display names are matched without confusing partial names', () => {
     other: { limitName: 'Astral', primary: { usedPercent: 99 } },
     model_0: { limitName: 'GPT-6 Astra', primary: { usedPercent: 35 } }
   } };
-  assert.equal(summarize(result).text, 'Codex Astra 65%');
+  assert.equal(summarize(result).text, 'Codex (shared) 80% · Astra 65%');
   delete result.rateLimitsByLimitId.model_0;
   assert.equal(summarize(result).text, 'Codex (shared) 80%');
 });
@@ -58,18 +58,40 @@ test('a reported model with missing numbers stays unavailable', () => {
     codex: { primary: { usedPercent: 20 } },
     astra: { primary: { usedPercent: null } }
   } };
-  assert.equal(summarize(result).text, 'Codex Astra: unavailable');
+  assert.equal(summarize(result).text, 'Codex (shared) 80% · Astra: unavailable');
 });
 
-test('staleness tracks the selected model and all of its reported windows', () => {
+test('staleness tracks shared and separate model windows', () => {
   const result = { rateLimitsByLimitId: {
     codex: { primary: { usedPercent: 80, resetsAt: 1 } },
     astra: { primary: { usedPercent: 10, resetsAt: 100 } },
     weekly: { limitName: 'Astra', secondary: { usedPercent: 40, resetsAt: 200 } }
   } };
-  assert.equal(summarize(result, 99000).text, `Codex Astra 60%(${require('../src/usage/usage').resetsAtLabel(200, 99000)})`);
+  assert.equal(summarize(result, 99000).stale, true);
+  delete result.rateLimitsByLimitId.codex.primary.resetsAt;
+  assert.equal(summarize(result, 99000).text, `Codex (shared) 20% · Astra 60%(${require('../src/usage/usage').resetsAtLabel(200, 99000)})`);
   assert.equal(summarize(result, 99000).stale, false);
   assert.equal(summarize(result, 100000).stale, true);
+});
+
+test('a model-only answer never doubles as the shared allowance', () => {
+  const model = { limitId: 'gpt-6.3-astra', primary: { usedPercent: 32 } };
+  assert.equal(summarize({ rateLimits: model }).text, 'Codex Astra 68%');
+  const result = { rateLimits: model, rateLimitsByLimitId: { 'gpt-6.3-astra': model } };
+  assert.equal(summarize(result).text, 'Codex Astra 68%');
+  assert.equal(summarize({ rateLimits: { ...model, limitId: 'spark' } }).text, 'Codex (shared): unavailable');
+});
+
+test('the codex ID represents one shared allowance even with Astra in its name', () => {
+  const main = { limitId: 'codex', limitName: 'Codex including Astra', primary: { usedPercent: 0, windowDurationMins: 10080 } };
+  assert.equal(summarize({ rateLimits: main, rateLimitsByLimitId: { codex: main, other: null } }).text, 'Codex (shared) 100%');
+});
+
+test('a legacy shared window omitted from the model map is also in the hover details', () => {
+  const result = { rateLimits: { limitId: 'codex', primary: { usedPercent: 10 } },
+    rateLimitsByLimitId: { astra: { primary: { usedPercent: 30 } } } };
+  assert.equal(summarize(result).text, 'Codex (shared) 90% · Astra 70%');
+  assert.deepEqual(buckets(result).map(b => b.limitId), ['codex', 'astra']);
 });
 
 test('shows each window by length, shortest first, with its own label', () => {

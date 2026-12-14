@@ -61,6 +61,8 @@ The counts and allowances show in the status bar along the bottom with no setup.
 The small mark on each icon's corner shows which assistant it is: an orange burst for Claude Code, a grey rosette for Codex, a blue arch for Antigravity.
 
 - **Order:** chats are grouped by repo, with this window's repo first. Within a repo, finished chats you haven't seen come first, and chats that stopped running come last.
+- **Other windows** show their chats while the repo is open. **Background** means work is running or waiting for input outside an open repo window.
+- **Recently opened** sits below the chats. Click a closed repo to open it in a new window. The row shows any unread count without listing the chats. To pick a particular chat directly, click the chat counts in the status bar.
 - **Open a chat:** click it. A chat from another repo opens that repo's window.
 - **viewing** means the chat is open in this window. **selected** means it's the last one you opened from the list.
 - **Size:** each chat shows how long ago it was active and how big it is. 🔸 marks 20 MB and up, 🔺 100 MB and up. Big chats are slow to open.
@@ -70,7 +72,7 @@ The small mark on each icon's corner shows which assistant it is: an orange burs
 ## The status bar
 
 - **Chat counts**, per assistant: `Claude ⟳ 2   Codex ⟳ 3 ✓ 1` (working, waiting, finished and not seen). It turns yellow when a chat is waiting for you.
-- **Allowances:** what's left of each usage window and when it resets, shortest window first, e.g. `Claude 95%(9pm) 79%(Sat)`. Hover for details and the signed-in account; click to refresh. It refreshes every five minutes on its own.
+- **Allowances:** what's left of each usage window and when it resets, shortest window first, e.g. `Claude 95%(9pm) 79%(Sat)`. Hover for details and the signed-in account; click to refresh. It refreshes every five minutes on its own. Codex shows the shared allowance. Astra appears beside it only if Codex reports a separate limit.
 - **Servers:** buttons for the repo open in the window.
 
   | Button | Click |
@@ -113,8 +115,8 @@ Add `.vscode/ai-status.json` to a repo to list its servers yourself, or to set h
 ## Privacy
 
 - The hooks save only chat IDs and states, never what you or the assistant wrote.
-- Chats are read from files already on your Mac; nothing is sent anywhere.
-- Allowances come from the official Claude, Codex and Antigravity programs. The extension never reads your sign-in files, tokens or cookies.
+- Chats are read from files already on your Mac. AI Status checks VS Code’s recent folders and shares open folder paths between your local windows. These stay on your Mac.
+- Allowances come from the official Claude, Codex and Antigravity programs. AI Status saves the latest reading, including the email and plan shown on hover, locally so your windows can share it. The extension never reads your sign-in files, tokens or cookies.
 - Claude's allowance uses an experimental interface that Anthropic may change. If it breaks, it shows "unavailable" and everything else keeps working.
 - No telemetry.
 

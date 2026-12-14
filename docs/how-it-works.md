@@ -57,6 +57,13 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 - Repos are ordered by their most urgent chat, in the same order.
 - A chat moves only when it enters a different group, to the top of it. New messages, renames and switching between working and waiting don't reshuffle the list. A reload rebuilds the order from scratch.
 
+### Recently opened repos
+
+- Each window records its local folders, process ID and start time in the extension’s local storage. The window removes its entry on exit. Other windows discard records from crashed or replaced processes.
+- Both trees keep open repos, work in progress, requests for input and visible chats expanded by default. A quiet repo without a window becomes one shortcut with an unread count. The status bar and chat picker still include all chats.
+- The extension asks VS Code for recent folders on startup, on focus and when open folders change. It checks up to 50 entries for up to 12 distinct local Git repos. It shows up to six shortcuts from that list, then any remaining quiet repos with chats. If the editor lacks `_workbench.getRecentlyOpened`, the shortcuts still work for repos with chats.
+- Clicking a shortcut opens the folder in a new local window. It sends no chat request and leaves unread replies alone.
+
 ### Opening a chat
 
 - A chat in this window's repo opens through `claude-vscode.editor.open` with `programmatic: "honor-preferred-location"`, which switches the sidebar chat instead of opening an editor tab.
@@ -117,7 +124,7 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 
 - Every window shows the same numbers. The last answer is kept in `~/.claude/ai-status/usage-<provider>.json`; each window reads it every 30 s, and only one window at a time asks the assistant again once it's due. A lock stops two windows asking at once, and expires after a minute if its window closed mid-read. A failed read is tried again after a minute.
 - Missing values never show as 0% or 100%. A failed refresh keeps the last numbers and marks them stale, as does a reset time that has passed.
-- Claude shows the all-models allowance, then Fable's own when reported. Codex shows Astra's own allowance when reported, otherwise the shared one, labelled "shared". Antigravity runs `agy usage --json` (without starting a background hub) and shows Gemini Models, then Argon's own when reported.
+- Claude shows the all-models allowance, then Fable's own when reported. Codex shows the shared allowance and adds Astra only when Codex reports a separate limit for it. Antigravity runs `agy usage --json` (without starting a background hub) and shows Gemini Models, then Argon's own when reported.
 
 ### Codex
 
@@ -130,7 +137,7 @@ Notes for anyone changing the code. For using the extension, see the [README](..
 - The short-lived Claude process gets only that request, never a prompt. Tools, MCP servers, hooks, saved sessions and settings files are all turned off for it, as are its telemetry, error reports and auto-updates.
 - The program is found in VS Code's bundled SDK, the newest installed Claude Code extension, or a local install, or at `claudeUsage.executablePath`.
 
-The extension never reads sign-in files, tokens or browser cookies, keeps account details in memory only, and sends no telemetry.
+The local usage cache includes the email and plan shown on hover when available. On macOS and Linux only the file owner can read newly written snapshots. The extension never reads sign-in files, tokens or browser cookies and sends no telemetry.
 
 ## Servers
 

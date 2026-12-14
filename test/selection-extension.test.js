@@ -16,8 +16,8 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const chat = (id, extra = {}) => ({ id, kind: 'claude', title: `Chat ${id}`, cwd: '/git/mine', state: 'done', seenAt: 0, updatedAt: 1000, ...extra });
 
-function fixture(initial, initialTabs = []) {
-  const state = { sessions: initial, marks: [], reads: 0, errors: [], opened: [], views: [], intervals: [], open: async () => undefined };
+function fixture(initial, initialTabs = [], recent = []) {
+  const state = { others: [], requests: [], recent, sessions: initial, marks: [], reads: 0, errors: [], opened: [], views: [], intervals: [], open: async () => undefined };
   const commands = new Map();
   const tabsChanged = new EventEmitter();
   const groupsChanged = new EventEmitter();
@@ -43,7 +43,11 @@ function fixture(initial, initialTabs = []) {
     env: { uriScheme: 'vscode', openExternal: async (url) => { state.opened.push(url.toString()); return state.open(url); } },
     commands: {
       registerCommand: (id, handler) => { commands.set(id, handler); return { dispose() {} }; },
-      executeCommand: async (id, ...args) => { state.opened.push([id, ...args]); return state.open(id, ...args); },
+      executeCommand: async (id, ...args) => {
+        if (id === '_workbench.getRecentlyOpened') return state.recent;
+        state.opened.push([id, ...args]);
+        return state.open(id, ...args);
+      },
     },
   };
   const file = path.join(__dirname, '../src/sessions/extension.js');
@@ -57,7 +61,11 @@ function fixture(initial, initialTabs = []) {
     setInterval: (fn) => { state.intervals.push(fn); return fn; }, clearInterval() {},
     require: (id) => {
       if (id === 'vscode') return vscode;
-      if (id === './sessions') return { ...helpers, createReader: () => () => { state.reads++; return state.sessions.filter((s) => s.kind === 'claude').map((s) => ({ ...s })); }, markSeen: seen, claimOpenRequest: () => undefined, requestOpen() {} };
+      if (id === './repos') return {
+        ...requireLocal(id), recentRepos: async (history) => history,
+        createWindowList: () => ({ update() {}, others: () => state.others, dispose() {} }),
+      };
+      if (id === './sessions') return { ...helpers, createReader: () => () => { state.reads++; return state.sessions.filter((s) => s.kind === 'claude').map((s) => ({ ...s })); }, markSeen: seen, claimOpenRequest: () => undefined, requestOpen(session) { state.requests.push(session); } };
       if (id === './codex') return { createCodexReader: () => () => state.sessions.filter((s) => s.kind === 'codex').map((s) => ({ ...s })), markCodexSeen: seen };
       if (id === './antigravity') return { createAntigravityReader: () => () => state.sessions.filter((s) => s.kind === 'antigravity').map((s) => ({ ...s })), markAntigravitySeen: seen };
       if (id === './icons') return { writeIcons: () => ({}) };
@@ -67,6 +75,7 @@ function fixture(initial, initialTabs = []) {
   module.exports.activate(context);
   return Object.assign(state, {
     tick: () => state.intervals[0](),
+    click: (item) => commands.get(item.command.command)(...item.command.arguments),
     select: (session) => commands.get('claudeSessionStatus.open')(session),
     selected: () => state.views[0].selection[0]?.id,
     tabs: (groups) => { tabGroups.all = groups; tabGroups.activeTabGroup = groups.find((g) => g.isActive) ?? groups[0]; tabsChanged.fire({ opened: [], closed: [], changed: groups.flatMap((g) => g.tabs) }); },
@@ -341,5 +350,90 @@ test('switching tabs and unfocusing the window do not trigger disk session reads
   app.focus(true);
   await settle();
   assert.equal(app.reads, 2);
+  app.dispose();
+});
+
+test('both trees hide closed repo chats and offer one click to open just the folder', async () => {
+  const app = fixture([chat('here'), chat('b', { cwd: '/git/other' })], [], ['/git/mine', '/git/plain', '/git/other']);
+  await settle();
+  for (const { options: { treeDataProvider: tree } } of app.views) {
+    const [here, recent] = tree.getChildren();
+    assert.equal(tree.getTreeItem(here).description, 'this window');
+    assert.equal(tree.getTreeItem(recent).label, 'Recently opened');
+    const [plain, other] = tree.getChildren(recent);
+    assert.equal(tree.getTreeItem(plain).label, 'plain');
+    assert.equal(tree.getParent(other), recent);
+    assert.equal(tree.getChildren(other).length, 0);
+    const button = tree.getTreeItem(other);
+    assert.equal(button.label, 'other');
+    assert.equal(button.description, '1 unread · Open ↗');
+    assert.equal(button.contextValue, undefined);
+    await app.click(button);
+  }
+  assert.equal(app.opened.length, 2);
+  for (const [command, uri, options] of app.opened) {
+    assert.equal(command, 'vscode.openFolder');
+    assert.equal(uri.fsPath, '/git/other');
+    assert.equal(options.forceNewWindow, true);
+    assert.equal(options.forceLocalWindow, true);
+  }
+  assert.deepEqual(app.requests, []);
+  assert.deepEqual(app.marks, []);
+  app.dispose();
+});
+
+test('other windows and background work move into and out of the list without losing chats', async () => {
+  const b = chat('b', { cwd: '/git/other', state: 'idle' });
+  const app = fixture([b]);
+  const tree = app.views[0].options.treeDataProvider;
+  const first = () => tree.getTreeItem(tree.getChildren()[0]);
+  assert.equal(first().label, 'Recently opened');
+  app.others = ['/git/other'];
+  app.tick();
+  assert.equal(first().description, 'other window');
+  assert.equal(tree.getChildren(tree.getChildren()[0])[0].id, 'b');
+  app.others = [];
+  app.tick();
+  assert.equal(first().label, 'Recently opened');
+  for (const state of ['working', 'waiting']) {
+    b.state = state;
+    app.tick();
+    assert.equal(first().description, `background · 1 ${state}`);
+  }
+  b.state = 'closed';
+  app.tick();
+  assert.equal(first().label, 'Recently opened');
+  app.dispose();
+});
+
+test('recent buttons work without chats and refresh when the window comes forward', async () => {
+  const app = fixture([], [], ['/git/one']);
+  await settle();
+  const tree = app.views[0].options.treeDataProvider;
+  const button = () => tree.getTreeItem(tree.getChildren(tree.getChildren()[0])[0]);
+  const previous = button();
+  assert.equal(previous.label, 'one');
+  app.recent = ['/git/two'];
+  app.focus(true);
+  await settle();
+  assert.equal(button().label, 'two');
+  await app.click(previous);
+  assert.deepEqual(app.opened, []);
+  app.open = async () => { throw new Error('missing folder'); };
+  await app.click(button());
+  assert.match(app.errors[0], /missing folder/);
+  app.dispose();
+});
+
+test('a visible Codex tab from another folder stays listed until the tab closes', async () => {
+  const b = chat('b', { kind: 'codex', cwd: '/git/other' });
+  const app = fixture([b], [group(codexTab('b'))]);
+  await settle();
+  const tree = app.views[0].options.treeDataProvider;
+  assert.equal(tree.getChildren(tree.getChildren()[0])[0].id, 'b');
+  assert.equal(app.selected(), 'b');
+  app.tabs([]);
+  await settle();
+  assert.equal(tree.getTreeItem(tree.getChildren()[0]).label, 'Recently opened');
   app.dispose();
 });

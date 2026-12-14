@@ -10,9 +10,14 @@ function windows(bucket) {
 }
 
 function buckets(result) {
-  const entries = Object.entries(result?.rateLimitsByLimitId || {});
-  if (entries.length) return entries.map(([id, value]) => ({ ...value, limitId: value.limitId || id }));
-  return result?.rateLimits ? [result.rateLimits] : [];
+  const all = Object.entries(result?.rateLimitsByLimitId || {})
+    .filter(([, value]) => value && typeof value === 'object')
+    .map(([id, value]) => ({ ...value, limitId: value.limitId || id }));
+  const single = result?.rateLimits;
+  if (single && typeof single === 'object' && !all.some(bucket => bucket.limitId === (single.limitId || 'codex'))) {
+    all.unshift(single);
+  }
+  return all;
 }
 
 function windowLabel(minutes) {
@@ -25,28 +30,18 @@ function windowLabel(minutes) {
 
 function summarize(result, now = Date.now(), providerId = 'codex', name = 'Codex') {
   const all = buckets(result);
-  const main = all.find(bucket => bucket.limitId === providerId) || result?.rateLimits;
-  const named = model => {
-    const pattern = new RegExp(`(?:^|[^a-z0-9])${model}(?:$|[^a-z0-9])`, 'i');
-    return all.filter(bucket => pattern.test(bucket.limitId || '') || pattern.test(bucket.limitName || ''));
-  };
-  if (providerId === 'claude') {
-    const overall = limitingSummary([main], name, now);
-    const fable = named('Fable');
-    if (!fable.length) return overall;
-    const own = limitingSummary(fable, 'Fable', now);
-    return { ...overall, text: `${overall.text} · ${own.text}`, stale: overall.stale || own.stale };
-  }
-  if (providerId === 'antigravity') {
-    const overall = limitingSummary([main], name, now);
-    const argon = named('Argon');
-    if (!argon.length) return overall;
-    const own = limitingSummary(argon, 'Argon', now);
-    return { ...overall, text: `${overall.text} · ${own.text}`, stale: overall.stale || own.stale };
-  }
-  const model = 'Astra';
-  const scoped = named(model);
-  return limitingSummary(scoped.length ? scoped : [main], scoped.length ? `${name} ${model}` : `${name} (shared)`, now);
+  const codex = providerId === 'codex';
+  const model = codex ? 'Astra' : providerId === 'claude' ? 'Fable' : 'Argon';
+  const pattern = new RegExp(`(?:^|[^a-z0-9])${model}(?:$|[^a-z0-9])`, 'i');
+  const scoped = all.filter(bucket => bucket.limitId !== providerId &&
+    (pattern.test(bucket.limitId || '') || pattern.test(bucket.limitName || '')));
+  const main = all.find(bucket => bucket.limitId === providerId) ||
+    all.find(bucket => !bucket.limitId && !scoped.includes(bucket));
+  const overall = limitingSummary([main], codex ? `${name} (shared)` : name, now);
+  if (!scoped.length) return overall;
+  const own = limitingSummary(scoped, model, now);
+  if (codex && !main) return { ...own, text: `${name} ${own.text}`, model };
+  return { ...overall, text: `${overall.text} · ${own.text}`, stale: overall.stale || own.stale, model };
 }
 
 function shortLabel(minutes) {

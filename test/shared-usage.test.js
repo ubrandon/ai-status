@@ -31,6 +31,7 @@ test('an answer is read again once due, sooner after a failure', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-status-due-'));
   assert.equal(shared.readShared('claude', dir), undefined);
   shared.writeShared('claude', { at: 1000, snapshot: { updatedAt: 1000 } }, dir);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(dir, 'usage-claude.json')).mode & 0o077, 0);
   assert.deepEqual(shared.readShared('claude', dir), { at: 1000, snapshot: { updatedAt: 1000 } });
   assert.equal(shared.due(undefined, 300_000, 0), true);
   assert.equal(shared.due({ at: 1000 }, 300_000, 200_000), false);

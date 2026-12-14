@@ -203,16 +203,14 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
           const start = Math.max(0, stat.size - TAIL_BYTES);
           const tail = readRange(file, start, stat.size);
           cached.parsedTo = start + tail.lastIndexOf(0x0a) + 1;
-          const info = parseRollout(dropPartialFirst(tail, start));
-          if (!info.turn && start > 0) Object.assign(info, findLastTurn(file, start));
+          const info = parseTail(file, tail, start);
           cached.info = mergeInfo({ firstPrompt: parseRollout(head.slice(0, head.lastIndexOf('\n') + 1)).firstPrompt }, info);
         }
       } else if (cached.meta && (!cached.meta.subagent || cached.meta.parentId) && stat.size > cached.parsedTo) {
         if (stat.size - cached.parsedTo > 4 * SCAN_BYTES) {
           const start = Math.max(0, stat.size - TAIL_BYTES);
           const tail = readRange(file, start, stat.size);
-          const info = parseRollout(dropPartialFirst(tail, start));
-          if (!info.turn && start > 0) Object.assign(info, findLastTurn(file, start));
+          const info = parseTail(file, tail, start);
           cached.info = mergeInfo(cached.info, info);
           cached.parsedTo = Math.max(cached.parsedTo, start + tail.lastIndexOf(0x0a) + 1);
         } else {
@@ -311,6 +309,13 @@ function createCodexReader({ codexDir = CODEX_DIR, hiddenFile, seenFile = SEEN_F
     }
     return sessions;
   };
+}
+
+function parseTail(file, tail, start) {
+  const info = parseRollout(dropPartialFirst(tail, start));
+  // Include the first line in the backwards scan in case a turn event straddles the cut.
+  if (!info.turn && start > 0) Object.assign(info, findLastTurn(file, start + tail.indexOf(0x0a) + 1));
+  return info;
 }
 
 function dropPartialFirst(buffer, start) {

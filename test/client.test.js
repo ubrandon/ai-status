@@ -36,11 +36,13 @@ function mockServer(respond) {
 test('handshake only calls read methods and cleans up its process', async () => {
   const mock = mockServer(message => {
     if (message.id === 1) return { id: 1, result: {} };
-    if (message.id === 2) return { id: 2, result: { account: { type: 'chatgpt', planType: 'pro' } } };
-    if (message.id === 3) return { id: 3, result: { rateLimits: { primary: { usedPercent: 38 } } } };
+    if (message.id === 2) return { id: 2, result: { account: { type: 'chatgpt', planType: 'pro', workspaceName: 'test' } } };
+    if (message.id === 3) return { id: 3, result: { accountId: "unused", rateLimits: { primary: { usedPercent: 38 } } } };
   });
   const result = await readUsage('codex', { spawnProcess: mock.spawnProcess });
   assert.equal(result.limits.rateLimits.primary.usedPercent, 38);
+  assert.equal('accountId' in result.limits, false);
+  assert.equal('workspaceName' in result.account, false);
   assert.deepEqual(mock.requests.map(r => r.method), ['initialize', 'initialized', 'account/read', 'account/rateLimits/read']);
   assert.equal(mock.child.signalCode, 'SIGTERM');
 });

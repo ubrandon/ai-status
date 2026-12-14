@@ -93,7 +93,10 @@ function readUsage(binary, { timeoutMs = 25000, signal, spawnProcess = spawn, on
         send({ id: 3, method: 'account/rateLimits/read' });
       } else if (message.id === 3) {
         if (!message.result || typeof message.result !== 'object') return finish(new Error('Codex returned no usage data.'));
-        finish(null, { account, limits: message.result, updatedAt: Date.now() });
+        // Only keep fields the indicator needs in the shared cache.
+        const { email, planType } = account;
+        const { rateLimits, rateLimitsByLimitId } = message.result;
+        finish(null, { account: { email, planType }, limits: { rateLimits, rateLimitsByLimitId }, updatedAt: Date.now() });
       } else if (message.method && message.id !== undefined) {
         send({ id: message.id, error: { code: -32601, message: 'This client only reads account usage.' } });
       }

@@ -12,7 +12,7 @@ function fixture() {
   const state = { shared: undefined, written: [], claimed: false, bars: [], intervals: [], commands: {} };
   const vscode = {
     StatusBarAlignment: { Right: 2 }, ThemeColor: class {},
-    MarkdownString: class { appendMarkdown() {} appendText() {} },
+    MarkdownString: class { value = ''; appendMarkdown() {} appendText(text) { this.value += text; } },
     Uri: { parse: (value) => value },
     window: { createStatusBarItem: () => { const bar = { show() {}, dispose() {} }; state.bars.push(bar); return bar; } },
     workspace: { getConfiguration: () => ({ get: (_key, fallback) => fallback }), onDidChangeConfiguration: () => ({ dispose() {} }) },
@@ -49,8 +49,22 @@ test('a window waiting on another stops spinning once that window\'s read fails'
   assert.match(app.bars[0].text, /unavailable/);
 });
 
+test('a click during a refresh in another window waits for its result and explains the shared allowance', async () => {
+  const app = fixture();
+  await app.commands['codexUsage.refresh']();
+  assert.equal(app.written.length, 0);
+  const main = { limitId: 'codex', primary: { usedPercent: 0, windowDurationMins: 10080 } };
+  app.shared = { at: Date.now(), snapshot: { account: {}, limits: { rateLimits: main, rateLimitsByLimitId: { codex: main } }, updatedAt: Date.now() } };
+  app.tick();
+  assert.equal(app.bars[0].text, 'Codex (shared) 100%');
+  assert.match(app.bars[0].tooltip.value, /Weekly: 100% left/);
+  assert.match(app.bars[0].tooltip.value, /no separate Astra/i);
+  assert.doesNotMatch(app.bars[0].tooltip.value, /Claude|Antigravity/);
+});
+
 test('a failed forced refresh preserves a newer shared snapshot instead of wiping it', async () => {
   const app = fixture();
+  app.claimed = true;
   const cached = { account: { email: 'a@b' }, limits: { rateLimits: { primary: { usedPercent: 20, windowDurationMins: 300 } } }, updatedAt: Date.now() };
   app.shared = { at: Date.now() + 1000, snapshot: cached };
   await app.commands['codexUsage.refresh']();

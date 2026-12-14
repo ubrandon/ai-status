@@ -62,6 +62,15 @@ test('a turn started long before the tail is still found', () => {
   assert.equal(session.title, 'go');
 });
 
+test('a completion split at the start of the last 256 KiB counts as finished', () => {
+  const dir = codexHome();
+  const done = event('task_complete', '2026-10-12T19:10:00Z');
+  const padding = ' '.repeat(256 * 1024 - done.length + 18);
+  writeRollout(dir, 'split', [meta('split'), event('user_message', '2026-10-12T19:00:00Z', { message: 'go' }),
+    event('task_started', '2026-10-12T19:00:01Z'), done, padding]);
+  assert.equal(reader(dir)()[0].state, 'done');
+});
+
 test('a growing rollout is read from where the last read stopped', () => {
   const dir = codexHome();
   const file = writeRollout(dir, 'a', [meta('a'), event('user_message', '2026-10-12T19:00:00Z', { message: 'go' }), event('task_started', '2026-10-12T19:00:01Z')]);
